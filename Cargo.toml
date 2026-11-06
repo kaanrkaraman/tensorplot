@@ -6,3 +6,8 @@ license = "MIT"
 description = "Neural network architecture diagrams (TikZ, SVG, PNG, PDF)"
 
 [dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.7", features = ["derive"] }
+resvg = "0.49.0"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.0"
