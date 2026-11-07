@@ -117,6 +117,7 @@ pub fn parse(src: &str) -> Result<Spec> {
     }));
     layers.push(layer(Kind::Fc, |l| {
         l.name = "lm_head".into();
+        l.gap = Some(3.0);
         l.units = get(c, &["vocab_size"]);
         l.depth = Some(30.0);
     }));

@@ -40,6 +40,7 @@ gap = 3
 [[layer]]
 kind = "fc"
 name = "lm_head"
+gap = 3
 units = 128256
 depth = 30
 

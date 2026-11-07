@@ -18,7 +18,6 @@ pub const FC_RELU: Rgb = Rgb(0.643, 0.286, 0.643);
 pub const SOFTMAX: Rgb = Rgb(0.417, 0.0, 0.417);
 pub const EDGE: Rgb = Rgb(0.083, 0.333, 0.333);
 pub const BLACK: Rgb = Rgb(0.0, 0.0, 0.0);
-// Transformer additions, picked to sit with the PNN palette.
 pub const EMBED: Rgb = Rgb(0.4, 0.7, 0.4);
 pub const NORM: Rgb = Rgb(0.6, 0.6, 0.6);
 pub const QUERY: Rgb = Rgb(0.35, 0.55, 0.9);
@@ -43,6 +42,8 @@ pub enum Anchor {
     East,
     /// Text sits above the point.
     South,
+    /// Text sits above and ends left of the point.
+    SouthEast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,10 @@ const SCALE: f64 = 0.2;
 const ZLABEL_T: f64 = 0.4537;
 /// Page angle of the depth axis (TikZ default z vector points down-left).
 const DEPTH_ANGLE: f64 = 45.0;
+/// TeX points per cm.
+pub const PT_PER_CM: f64 = 28.3465;
+/// Rough width of a 10pt Latin Modern digit/letter, pt.
+const CHAR_PT: f64 = 5.0;
 /// Output arrow length after sink layers, cm.
 const OUT_ARROW: f64 = 1.5;
 
@@ -250,8 +255,8 @@ fn resolve(l: &Layer, d: Dims) -> Result<(Vec<Block>, String)> {
         }
         Kind::Ffn => {
             let (dim, hid) = (need(d.dim, "dim")?, need(l.hidden, "hidden")?);
-            let up = || Block::new(3.0, tall(hid), deep, CONV, 0.4);
-            let down = Block::new(2.0, tall(dim), deep, CONV, 0.4).x("down");
+            let up = || Block::new(4.0, tall(hid), deep, CONV, 0.4);
+            let down = Block::new(4.0, tall(dim), deep, CONV, 0.4).x("down");
             match l.act {
                 Act::Swiglu => (
                     vec![up().band(CONV_RELU).x("gate"), up().x("up"), down],
@@ -271,9 +276,9 @@ fn resolve(l: &Layer, d: Dims) -> Result<(Vec<Block>, String)> {
             let n = need(l.experts, "experts")?;
             let k = l.top_k.unwrap_or(1);
             let t = tall(hid);
-            let mut v = vec![Block::new(1.0, tall(dim), deep, POOL, 0.5).x("router")];
-            v.extend((0..l.shared.min(2)).map(|_| Block::new(2.0, t, deep, EMBED, 0.5).x("S")));
-            // all experts when few, else the active ones plus two idle
+            // router and shared experts stay unlabelled: too narrow, and the caption says it
+            let mut v = vec![Block::new(1.0, tall(dim), deep, POOL, 0.5)];
+            v.extend((0..l.shared.min(2)).map(|_| Block::new(2.0, t, deep, EMBED, 0.5)));
             let shown = if n <= 8 { n } else { (k + 2).min(n).min(12) };
             v.extend((0..shown).map(|i| {
                 let b = if i < k {
@@ -328,6 +333,10 @@ struct Node {
     top: f64,
     /// Half page height incl. depth projection, cm.
     reach: f64,
+    /// Half depth, cm.
+    front: f64,
+    /// Index of its depth label in `Layout::texts`.
+    zlabel: Option<usize>,
     dims: Dims,
     consumers: u32,
 }
@@ -337,6 +346,14 @@ struct Layout {
     nodes: Vec<Node>,
     prims: Vec<Prim>,
     conns: Vec<Prim>,
+    /// Drawn last, so no box hides a label.
+    texts: Vec<Prim>,
+    /// Finished repeat frames (page cm), so later arcs crossing them clear the label.
+    frames: Vec<Rect>,
+    /// The next layer crosses a frame edge, so it needs a lane clear of both boxes.
+    crossing: bool,
+    /// Consumer count per layer, in placement order (from a pre-pass).
+    fanout: Vec<u32>,
     /// Skip arcs as (x0, x1, y) so overlapping ones stack.
     arcs: Vec<(f64, f64, f64)>,
 }
@@ -353,8 +370,10 @@ impl Layout {
         for l in layers {
             if l.kind == Kind::Repeat {
                 let (p0, c0) = (self.prims.len(), self.conns.len());
+                self.crossing = true;
                 self.place_all(&l.layers)?;
                 self.frame(p0, c0, l);
+                self.crossing = true;
             } else {
                 self.place(l)?;
             }
@@ -368,7 +387,8 @@ impl Layout {
         } else {
             l.from.iter().map(|k| self.find(k)).collect::<Result<_>>()?
         };
-        let src = inputs.first().map(|&i| &self.nodes[i]);
+        let src_i = inputs.first().copied();
+        let src = src_i.map(|i| &self.nodes[i]);
         let mut d = src.map(|s| s.dims).unwrap_or_default();
         d.size = match l.kind {
             Kind::Pool => l.size.or(d.size.map(|s| (s / 2).max(1))),
@@ -391,25 +411,41 @@ impl Layout {
             Some(s) => s.row,
             None => 0.0,
         });
+        // Row changes need a lane clear of both boxes' projected depth.
         let west = inputs
             .iter()
-            .map(|&i| self.nodes[i].east + gap)
+            .map(|&i| {
+                let s = &self.nodes[i];
+                if s.row == row && self.fanout[i] < 2 && !self.crossing {
+                    s.east + gap
+                } else {
+                    (s.east + gap).max(s.east + ZK * (s.front + front) + 1.0)
+                }
+            })
             .reduce(f64::max)
             .unwrap_or(0.0);
+        // One shared vertical per layer, right of every source's back face.
+        let lane = inputs
+            .iter()
+            .map(|&i| self.nodes[i].east + ZK * self.nodes[i].front)
+            .fold(f64::MIN, f64::max);
+        let mid = f64::midpoint(lane, west - ZK * front);
 
+        self.crossing = false;
         let merge = inputs.len() > 1;
+        let attached = gap == 0.0 && !merge && src.is_some_and(|s| s.row == row);
         for &i in &inputs {
             let s = &self.nodes[i];
             let (a, b) = ([s.east, s.row, 0.0], [west, row, 0.0]);
-            if s.row == row && gap == 0.0 && inputs.len() == 1 {
-                // attached, like PNN pools
-            } else if s.row == row {
+            if attached {
+                continue;
+            }
+            if s.row == row {
                 self.conns.push(Prim::Connection {
                     pts: vec![a, b],
                     arrow: 0,
                 });
             } else {
-                let mid = f64::midpoint(s.east, west);
                 self.conns.push(Prim::Connection {
                     pts: vec![a, [mid, s.row, 0.0], [mid, row, 0.0], b],
                     // merges point out of each source, so heads don't stack at the target
@@ -436,14 +472,29 @@ impl Layout {
                 Font::Normal,
                 &s.to_string(),
             );
-            self.prims.push(t);
+            self.texts.push(t);
         }
         let mut east = west;
+        let mut zlabel = None;
         for b in &blocks {
-            east = block(&mut self.prims, east, row, b);
+            let base = (row - top, front);
+            (east, zlabel) = block(&mut self.prims, &mut self.texts, east, row, b, base);
+        }
+        // An attached layer as deep as its source would hide the source's depth label:
+        // move that label to this layer's east face.
+        if attached
+            && zlabel.is_none()
+            && let (Some(s), Some(last)) = (src_i.map(|i| &self.nodes[i]), blocks.last())
+            && let Some(idx) = s.zlabel
+            && last.depth >= s.dims.depth.unwrap_or(f64::MAX)
+            && let Prim::Text { at, .. } = &mut self.texts[idx]
+        {
+            let (h, z) = (last.height * SCALE / 2.0, last.depth * SCALE / 2.0);
+            *at = zlabel_at(east, row - h, z);
+            zlabel = Some(idx);
         }
         if !caption.is_empty() {
-            self.prims.push(Prim::Text {
+            self.texts.push(Prim::Text {
                 at: [f64::midpoint(west, east), row - top, front],
                 shift: (0.0, -16.0),
                 anchor: Anchor::North,
@@ -459,6 +510,8 @@ impl Layout {
             row,
             top,
             reach,
+            front,
+            zlabel,
             dims: d,
             consumers: 0,
         });
@@ -470,11 +523,19 @@ impl Layout {
         let s = &self.nodes[j];
         let start = [s.east, s.row + s.top, 0.0];
         let x0 = s.east;
+        // clear the back faces, which the depth projection lifts by ZK * front
         let mut y = self.nodes[j..]
             .iter()
-            .map(|n| n.row + n.top)
+            .map(|n| n.row + n.reach)
             .fold(y_end, f64::max)
-            + 0.6;
+            + 0.4;
+        // an arc crossing a frame's side goes over the frame and its label
+        for &(lo, hi) in &self.frames {
+            let crosses = (x0 < lo.0) != (x < lo.0) || (x0 < hi.0) != (x < hi.0);
+            if crosses && x0 < hi.0 && lo.0 < x {
+                y = y.max(hi.1 + 0.8);
+            }
+        }
         while self
             .arcs
             .iter()
@@ -510,17 +571,18 @@ impl Layout {
         let (lo, hi) = bbox(arcs.chain([lo, hi])).unwrap_or((lo, hi));
         let (lo, hi) = ((lo.0 - 0.4, lo.1 - 1.2), (hi.0 + 0.4, hi.1 + 0.3));
         self.prims.push(Prim::Frame { lo, hi });
+        self.frames.push((lo, hi));
         let times = l.times.map(|n| format!("×{n}")).unwrap_or_default();
         let label = format!("{} {times}", l.name);
-        self.prims.push(Prim::Text {
-            at: [f64::midpoint(lo.0, hi.0), hi.1, 0.0],
+        self.texts.push(Prim::Text {
+            // top-right: arcs rise from attention mid-frame and would cross a centered title
+            at: [hi.0, hi.1, 0.0],
             shift: (0.0, 0.0),
-            anchor: Anchor::South,
+            anchor: Anchor::SouthEast,
             rotate: 0.0,
             font: Font::Bold,
             text: label.trim().into(),
         });
-        // The next layer leaves from the frame edge.
         if let Some(n) = self.nodes.last_mut() {
             n.east = n.east.max(hi.0);
         }
@@ -532,7 +594,10 @@ impl Layout {
 /// # Errors
 /// A layer lacks the dimensions its kind needs, or references an unknown layer.
 pub fn build(spec: &Spec) -> Result<Scene> {
-    let mut lay = Layout::default();
+    let mut lay = Layout {
+        fanout: fanout(&spec.layers),
+        ..Layout::default()
+    };
     lay.place_all(&spec.layers)?;
     for n in lay.nodes.iter().filter(|n| n.consumers == 0) {
         lay.conns.push(Prim::Connection {
@@ -542,7 +607,39 @@ pub fn build(spec: &Spec) -> Result<Scene> {
     }
     let mut prims = lay.prims;
     prims.extend(lay.conns);
+    prims.extend(lay.texts);
     Ok(Scene { prims })
+}
+
+/// How many layers read each layer, in placement order, so a branching source's
+/// first consumer already leaves room for the branch lane.
+fn fanout(layers: &[Layer]) -> Vec<u32> {
+    fn flat<'a>(layers: &'a [Layer], out: &mut Vec<&'a Layer>) {
+        for l in layers {
+            if l.kind == Kind::Repeat {
+                flat(&l.layers, out);
+            } else {
+                out.push(l);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    flat(layers, &mut all);
+    let mut count = vec![0; all.len()];
+    for (n, l) in all.iter().enumerate() {
+        if l.from.is_empty() {
+            if let Some(p) = n.checked_sub(1) {
+                count[p] += 1;
+            }
+        } else {
+            for k in &l.from {
+                if let Some(p) = all[..n].iter().rposition(|x| x.key() == k) {
+                    count[p] += 1;
+                }
+            }
+        }
+    }
+    count
 }
 
 type Rect = ((f64, f64), (f64, f64));
@@ -573,14 +670,27 @@ fn lerp(a: P3, b: P3, t: f64) -> P3 {
     [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-/// Port of PNN `Box` / `RightBandedBox`, same draw order, centered on row `cy`. Returns east x.
-fn block(out: &mut Vec<Prim>, x0: f64, cy: f64, b: &Block) -> f64 {
+fn zlabel_at(x: f64, yb: f64, z: f64) -> P3 {
+    lerp([x, yb, z], [x, yb, -z], ZLABEL_T)
+}
+
+/// Port of PNN `Box` / `RightBandedBox`, same draw order, centered on row `cy`.
+/// Width labels go on the layer's shared `base` (y, z). Returns east x and the depth
+/// label's index in `texts`.
+fn block(
+    out: &mut Vec<Prim>,
+    texts: &mut Vec<Prim>,
+    x0: f64,
+    cy: f64,
+    b: &Block,
+    base: (f64, f64),
+) -> (f64, Option<usize>) {
     let (h, z) = (b.height * SCALE / 2.0, b.depth * SCALE / 2.0);
     let (yt, yb) = (cy + h, cy - h);
     let fill = Some((b.style.fill, b.style.opacity));
     let bandfill = b.style.band.map(|c| (c, 0.6));
     let mut k = x0;
-    for (i, w) in b.widths.iter().enumerate() {
+    for w in &b.widths {
         let l = k;
         k += w * SCALE;
         let r = k - w * SCALE / 3.0;
@@ -603,11 +713,14 @@ fn block(out: &mut Vec<Prim>, x0: f64, cy: f64, b: &Block) -> f64 {
             out.push(poly(vec![d, a, bb, c], None, BLACK));
             out.push(poly(vec![d, a, hh, e], None, BLACK));
         }
-        if let Some(t) = b.xlabels.get(i)
-            && !t.is_empty()
-        {
-            out.push(text(lerp(bb, c, 0.5), Anchor::North, 0.0, Font::Normal, t));
+    }
+    let mut x = x0;
+    for (t, w) in label_runs(b) {
+        if !t.is_empty() {
+            let at = [x + w / 2.0, base.0, base.1];
+            texts.push(text(at, Anchor::North, 0.0, Font::Normal, t));
         }
+        x += w;
     }
     let east_face = vec![[k, yt, z], [k, yt, -z], [k, yb, -z], [k, yb, z]];
     out.push(poly(east_face.clone(), fill, BLACK));
@@ -615,11 +728,31 @@ fn block(out: &mut Vec<Prim>, x0: f64, cy: f64, b: &Block) -> f64 {
         out.push(poly(east_face.clone(), Some(bf), bc));
         out.push(poly(east_face, None, BLACK));
     }
-    if let Some(t) = &b.zlabel {
-        let at = lerp([k, yb, z], [k, yb, -z], ZLABEL_T);
-        out.push(text(at, Anchor::North, DEPTH_ANGLE, Font::Small, t));
+    let zlabel = b.zlabel.as_ref().map(|t| {
+        let at = zlabel_at(k, yb, z);
+        texts.push(text(at, Anchor::North, DEPTH_ANGLE, Font::Small, t));
+        texts.len() - 1
+    });
+    (k, zlabel)
+}
+
+/// Width labels with their spans (cm). Identical neighbours too narrow for their text
+/// share one label centered on the run (`128 128` on thin boxes → one `128`).
+fn label_runs(b: &Block) -> Vec<(&str, f64)> {
+    let fits = |t: &str, w: f64| CHAR_PT * t.chars().count() as f64 + 4.0 <= w * PT_PER_CM;
+    let mut out: Vec<(&str, f64, bool)> = Vec::new();
+    for (i, &w) in b.widths.iter().enumerate() {
+        let t = b.xlabels.get(i).map_or("", String::as_str);
+        let w = w * SCALE;
+        match out.last_mut() {
+            Some((pt, pw, crowded)) if *pt == t && !t.is_empty() && (*crowded || !fits(t, w)) => {
+                *pw += w;
+                *crowded = true;
+            }
+            _ => out.push((t, w, !fits(t, w))),
+        }
     }
-    k
+    out.into_iter().map(|(t, w, _)| (t, w)).collect()
 }
 
 #[cfg(test)]

@@ -5,9 +5,8 @@ use std::fmt::Write;
 #[cfg(feature = "cli")]
 use anyhow::{Context, Result};
 
-use crate::scene::{Anchor, EDGE, Font, P3, Prim, Rgb, Scene, page};
+use crate::scene::{Anchor, EDGE, Font, P3, PT_PER_CM, Prim, Rgb, Scene, page};
 
-const PT_PER_CM: f64 = 28.3465;
 /// TikZ default node `inner sep`, 0.333em at 10pt.
 const INNER_SEP: f64 = 3.33;
 const MARGIN: f64 = 30.0;
@@ -122,6 +121,7 @@ pub fn render(scene: &Scene) -> String {
                     Anchor::North => (0.0, INNER_SEP + 0.72 * size, "middle"),
                     Anchor::East => (-INNER_SEP, 0.35 * size, "end"),
                     Anchor::South => (0.0, -INNER_SEP - 0.22 * size, "middle"),
+                    Anchor::SouthEast => (-INNER_SEP, -INNER_SEP - 0.22 * size, "end"),
                 };
                 let _ = writeln!(
                     s,

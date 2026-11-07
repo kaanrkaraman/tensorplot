@@ -87,6 +87,7 @@ pub fn render(scene: &Scene, snippet: bool) -> String {
                     Anchor::North => "north",
                     Anchor::East => "east",
                     Anchor::South => "south",
+                    Anchor::SouthEast => "south east",
                 };
                 let font = match font {
                     Font::Normal => "",
