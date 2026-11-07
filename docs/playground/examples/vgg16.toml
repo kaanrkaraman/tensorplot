@@ -1,0 +1,71 @@
+# VGG16, after PlotNeuralNet's examples/VGG16.
+[[layer]]
+kind = "conv"
+name = "conv1"
+channels = [64, 64]
+size = 224
+relu = true
+
+[[layer]]
+kind = "pool"
+
+[[layer]]
+kind = "conv"
+name = "conv2"
+channels = [128, 128]
+relu = true
+
+[[layer]]
+kind = "pool"
+
+[[layer]]
+kind = "conv"
+name = "conv3"
+channels = [256, 256, 256]
+relu = true
+
+[[layer]]
+kind = "pool"
+
+[[layer]]
+kind = "conv"
+name = "conv4"
+channels = [512, 512, 512]
+relu = true
+
+[[layer]]
+kind = "pool"
+
+[[layer]]
+kind = "conv"
+name = "conv5"
+channels = [512, 512, 512]
+relu = true
+
+[[layer]]
+kind = "pool"
+
+[[layer]]
+kind = "fc"
+name = "fc6"
+units = 4096
+relu = true
+gap = 3
+
+[[layer]]
+kind = "fc"
+name = "fc7"
+units = 4096
+relu = true
+
+[[layer]]
+kind = "fc"
+name = "fc8+softmax"
+units = 1000
+relu = true
+gap = 1.5
+label = ""
+
+[[layer]]
+kind = "softmax"
+label = "K"

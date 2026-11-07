@@ -1,0 +1,47 @@
+# Llama 3 8B: pre-norm decoder, GQA, SwiGLU, ×32.
+[[layer]]
+kind = "embed"
+id = "x"
+dim = 4096
+seq = 8192
+units = 128256
+
+[[layer]]
+kind = "repeat"
+name = "decoder"
+times = 32
+
+[[layer.layer]]
+kind = "norm"
+rms = true
+gap = 3
+
+[[layer.layer]]
+kind = "attention"
+id = "attn"
+heads = 32
+kv_heads = 8
+
+[[layer.layer]]
+kind = "norm"
+rms = true
+skip = ["x"]
+
+[[layer.layer]]
+kind = "ffn"
+hidden = 14336
+
+[[layer]]
+kind = "norm"
+rms = true
+skip = ["attn"]
+gap = 3
+
+[[layer]]
+kind = "fc"
+name = "lm_head"
+units = 128256
+depth = 30
+
+[[layer]]
+kind = "softmax"

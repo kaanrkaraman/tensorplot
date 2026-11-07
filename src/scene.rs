@@ -1,8 +1,8 @@
 //! Layout: spec → backend-neutral 3D scene (cm), drawn in PlotNeuralNet's style.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
-use crate::spec::{Kind, Layer, Spec};
+use crate::spec::{Act, Kind, Layer, Spec};
 
 pub type P3 = [f64; 3];
 
@@ -18,6 +18,22 @@ pub const FC_RELU: Rgb = Rgb(0.643, 0.286, 0.643);
 pub const SOFTMAX: Rgb = Rgb(0.417, 0.0, 0.417);
 pub const EDGE: Rgb = Rgb(0.083, 0.333, 0.333);
 pub const BLACK: Rgb = Rgb(0.0, 0.0, 0.0);
+// Transformer additions, picked to sit with the PNN palette.
+pub const EMBED: Rgb = Rgb(0.4, 0.7, 0.4);
+pub const NORM: Rgb = Rgb(0.6, 0.6, 0.6);
+pub const QUERY: Rgb = Rgb(0.35, 0.55, 0.9);
+pub const KEY: Rgb = Rgb(0.3, 0.75, 0.75);
+pub const VALUE: Rgb = Rgb(0.55, 0.45, 0.85);
+pub const LATENT: Rgb = Rgb(0.9, 0.5, 0.6);
+
+/// TikZ default `z={(-3.85mm,-3.85mm)}`.
+pub const ZK: f64 = 0.385;
+
+/// Page position in cm (y up) under TikZ's default 3D projection.
+#[must_use]
+pub fn page([x, y, z]: P3) -> (f64, f64) {
+    (x - ZK * z, y - ZK * z)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Anchor {
@@ -25,6 +41,8 @@ pub enum Anchor {
     North,
     /// Text ends left of the point.
     East,
+    /// Text sits above the point.
+    South,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +62,10 @@ pub enum Prim {
     },
     /// Hidden box edge: densely dashed, opacity 0.7.
     Dashed(P3, P3),
-    /// Ultra-thick edge-colored line with an arrowhead at its middle.
-    Connection(P3, P3),
+    /// Ultra-thick edge-colored polyline, arrowhead at the middle of segment `arrow`.
+    Connection { pts: Vec<P3>, arrow: usize },
+    /// Dashed rounded rectangle in page cm (the z = 0 plane): a repeat block.
+    Frame { lo: (f64, f64), hi: (f64, f64) },
     Text {
         at: P3,
         /// Extra page-space offset in pt (unrotated).
@@ -69,6 +89,8 @@ const SCALE: f64 = 0.2;
 const ZLABEL_T: f64 = 0.4537;
 /// Page angle of the depth axis (TikZ default z vector points down-left).
 const DEPTH_ANGLE: f64 = 45.0;
+/// Output arrow length after sink layers, cm.
+const OUT_ARROW: f64 = 1.5;
 
 struct Style {
     fill: Rgb,
@@ -76,7 +98,7 @@ struct Style {
     band: Option<Rgb>,
 }
 
-/// One resolved block in raw PNN units.
+/// One box run in raw PNN units; a layer is one or more of these, attached.
 struct Block {
     widths: Vec<f64>,
     height: f64,
@@ -84,148 +106,452 @@ struct Block {
     style: Style,
     xlabels: Vec<String>,
     zlabel: Option<String>,
-    gap: f64,
 }
 
-/// PNN's hand-picked VGG sizes fit `5.1 * log2(size)` (224 → 40, 56 → 30).
-fn side(size: u32) -> f64 {
-    5.1 * f64::from(size).log2()
-}
-
-fn band(relu: bool, c: Rgb) -> Option<Rgb> {
-    relu.then_some(c)
-}
-
-fn resolve(l: &Layer, size: Option<u32>, prev_depth: Option<f64>) -> Result<Block> {
-    let need_size = || match size {
-        Some(s) => Ok(s),
-        None => bail!(
-            "{:?} layer {:?} needs `size` (or a preceding layer with one)",
-            l.kind,
-            l.name
-        ),
-    };
-    let need_units = || match l.units {
-        Some(u) => Ok(u),
-        None => bail!("{:?} layer {:?} needs `units`", l.kind, l.name),
-    };
-    let gap = l.gap.unwrap_or(match l.kind {
-        Kind::Pool | Kind::Softmax => 0.0,
-        Kind::Conv | Kind::Fc => 2.0,
-    });
-    let b = match l.kind {
-        Kind::Conv => {
-            if l.channels.is_empty() && l.width.is_none() {
-                bail!("conv layer {:?} needs `channels`", l.name);
-            }
-            let s = need_size()?;
-            Block {
-                widths: l
-                    .channels
-                    .iter()
-                    .map(|&c| (f64::from(c).log2() - 4.0).max(1.0))
-                    .collect(),
-                height: side(s),
-                depth: side(s),
-                style: Style {
-                    fill: CONV,
-                    opacity: 0.4,
-                    band: band(l.relu, CONV_RELU),
-                },
-                xlabels: l.channels.iter().map(u32::to_string).collect(),
-                zlabel: Some(s.to_string()),
-                gap,
-            }
-        }
-        Kind::Pool => {
-            let s = need_size()?;
-            Block {
-                widths: vec![1.0],
-                height: side(s),
-                depth: side(s),
-                style: Style {
-                    fill: POOL,
-                    opacity: 0.5,
-                    band: None,
-                },
-                xlabels: vec![],
-                zlabel: None,
-                gap,
-            }
-        }
-        Kind::Fc => {
-            let u = need_units()?;
-            Block {
-                widths: vec![3.0],
-                height: 3.0,
-                depth: (f64::from(u) / 40.0).clamp(3.0, 100.0),
-                style: Style {
-                    fill: FC,
-                    opacity: 0.4,
-                    band: band(l.relu, FC_RELU),
-                },
-                xlabels: vec!["1".into()],
-                zlabel: Some(u.to_string()),
-                gap,
-            }
-        }
-        Kind::Softmax => Block {
-            widths: vec![1.5],
-            height: 3.0,
-            depth: l
-                .units
-                .map(|u| (f64::from(u) / 40.0).clamp(3.0, 100.0))
-                .or(prev_depth)
-                .unwrap_or(25.0),
+impl Block {
+    fn new(width: f64, height: f64, depth: f64, fill: Rgb, opacity: f64) -> Self {
+        Self {
+            widths: vec![width],
+            height,
+            depth,
             style: Style {
-                fill: SOFTMAX,
-                opacity: 0.8,
+                fill,
+                opacity,
                 band: None,
             },
             xlabels: vec![],
             zlabel: None,
-            gap,
-        },
-    };
-    Ok(Block {
-        widths: l.width.clone().unwrap_or(b.widths),
-        height: l.height.unwrap_or(b.height),
-        depth: l.depth.or(l.height).unwrap_or(b.depth),
-        zlabel: l.label.clone().or(b.zlabel).filter(|t| !t.is_empty()),
-        ..b
-    })
+        }
+    }
+
+    fn band(mut self, c: Rgb) -> Self {
+        self.style.band = Some(c);
+        self
+    }
+
+    fn x(mut self, t: impl Into<String>) -> Self {
+        self.xlabels = vec![t.into()];
+        self
+    }
 }
 
-/// Lay layers out left to right and emit primitives.
+/// Inherited tensor dimensions at a layer's input.
+#[derive(Clone, Copy, Default)]
+struct Dims {
+    size: Option<u32>,
+    dim: Option<u32>,
+    seq: Option<u32>,
+    depth: Option<f64>,
+}
+
+fn lg(n: u32) -> f64 {
+    f64::from(n.max(1)).log2()
+}
+
+/// PNN's hand-picked VGG sizes fit `5.1 * log2(size)` (224 → 40, 56 → 30).
+fn side(size: u32) -> f64 {
+    5.1 * lg(size.max(2))
+}
+
+/// Transformer box height for a feature width (4096 → 30).
+fn tall(n: u32) -> f64 {
+    2.5 * lg(n)
+}
+
+/// Box width for a head count (32 → 7, 1 → 2).
+fn heads_w(n: u32) -> f64 {
+    2.0 + lg(n)
+}
+
+fn units_depth(u: u32) -> f64 {
+    (f64::from(u) / 40.0).clamp(3.0, 100.0)
+}
+
+/// Spec layer → boxes + caption.
+#[expect(clippy::too_many_lines, reason = "one arm per layer kind")]
+fn resolve(l: &Layer, d: Dims) -> Result<(Vec<Block>, String)> {
+    let need = |v: Option<u32>, what: &str| {
+        v.ok_or_else(|| anyhow!("{:?} layer {:?} needs `{what}`", l.kind, l.name))
+    };
+    let deep = d.seq.map_or(20.0, tall);
+    let (mut blocks, caption) = match l.kind {
+        Kind::Conv => {
+            if l.channels.is_empty() && l.width.is_none() {
+                bail!("conv layer {:?} needs `channels`", l.name);
+            }
+            let s = need(d.size, "size")?;
+            let mut b = Block::new(0.0, side(s), side(s), CONV, 0.4);
+            b.widths = l.channels.iter().map(|&c| (lg(c) - 4.0).max(1.0)).collect();
+            b.xlabels = l.channels.iter().map(u32::to_string).collect();
+            b.zlabel = Some(s.to_string());
+            if l.relu {
+                b = b.band(CONV_RELU);
+            }
+            (vec![b], String::new())
+        }
+        Kind::Pool => {
+            let s = need(d.size, "size")?;
+            (
+                vec![Block::new(1.0, side(s), side(s), POOL, 0.5)],
+                String::new(),
+            )
+        }
+        Kind::Fc => {
+            let u = need(l.units, "units")?;
+            let mut b = Block::new(3.0, 3.0, units_depth(u), FC, 0.4).x("1");
+            b.zlabel = Some(u.to_string());
+            if l.relu {
+                b = b.band(FC_RELU);
+            }
+            (vec![b], String::new())
+        }
+        Kind::Softmax => {
+            let depth = l.units.map(units_depth).or(d.depth).unwrap_or(25.0);
+            (
+                vec![Block::new(1.5, 3.0, depth, SOFTMAX, 0.8)],
+                String::new(),
+            )
+        }
+        Kind::Embed => {
+            let dim = need(d.dim, "dim")?;
+            let mut b = Block::new(2.0, tall(dim), deep, EMBED, 0.5).x(dim.to_string());
+            b.zlabel = d.seq.map(|s| s.to_string());
+            (vec![b], "Embedding".into())
+        }
+        Kind::Norm => {
+            let dim = need(d.dim, "dim")?;
+            let name = if l.rms { "RMSNorm" } else { "LayerNorm" };
+            (
+                vec![Block::new(0.8, tall(dim), deep, NORM, 0.6)],
+                name.into(),
+            )
+        }
+        Kind::Attention => {
+            let (dim, h) = (need(d.dim, "dim")?, need(l.heads, "heads")?);
+            let kv = l.kv_heads.unwrap_or(h);
+            let t = tall(dim);
+            let mut v = vec![Block::new(heads_w(h), t, deep, QUERY, 0.4).x("Q")];
+            let caption = if let Some(r) = l.kv_rank {
+                v.push(Block::new(1.0, tall(r), deep, LATENT, 0.6).x("c"));
+                format!("MLA ({h} heads, latent {r})")
+            } else if kv == h {
+                format!("MHA ({h} heads)")
+            } else if kv == 1 {
+                format!("MQA ({h} q, 1 kv head)")
+            } else {
+                format!("GQA ({h} q, {kv} kv heads)")
+            };
+            v.push(Block::new(heads_w(kv), t, deep, KEY, 0.4).x("K"));
+            v.push(Block::new(heads_w(kv), t, deep, VALUE, 0.4).x("V"));
+            let mut o = Block::new(1.0, t, deep, QUERY, 0.6).x("O");
+            o.zlabel = d.seq.map(|s| s.to_string());
+            v.push(o);
+            (v, caption)
+        }
+        Kind::Ffn => {
+            let (dim, hid) = (need(d.dim, "dim")?, need(l.hidden, "hidden")?);
+            let up = || Block::new(3.0, tall(hid), deep, CONV, 0.4);
+            let down = Block::new(2.0, tall(dim), deep, CONV, 0.4).x("down");
+            match l.act {
+                Act::Swiglu => (
+                    vec![up().band(CONV_RELU).x("gate"), up().x("up"), down],
+                    format!("SwiGLU FFN ({hid})"),
+                ),
+                Act::Gelu | Act::Relu => {
+                    let name = if l.act == Act::Gelu { "GELU" } else { "ReLU" };
+                    (
+                        vec![up().band(CONV_RELU).x("up"), down],
+                        format!("{name} FFN ({hid})"),
+                    )
+                }
+            }
+        }
+        Kind::Moe => {
+            let (dim, hid) = (need(d.dim, "dim")?, need(l.hidden, "hidden")?);
+            let n = need(l.experts, "experts")?;
+            let k = l.top_k.unwrap_or(1);
+            let t = tall(hid);
+            let mut v = vec![Block::new(1.0, tall(dim), deep, POOL, 0.5).x("router")];
+            v.extend((0..l.shared.min(2)).map(|_| Block::new(2.0, t, deep, EMBED, 0.5).x("S")));
+            // all experts when few, else the active ones plus two idle
+            let shown = if n <= 8 { n } else { (k + 2).min(n).min(12) };
+            v.extend((0..shown).map(|i| {
+                let b = if i < k {
+                    Block::new(2.0, t, deep, FC, 0.4).band(FC_RELU)
+                } else {
+                    Block::new(2.0, t, deep, FC, 0.15)
+                };
+                b.x(if i + 1 == shown && n > shown {
+                    "…"
+                } else {
+                    ""
+                })
+            }));
+            let shared = match l.shared {
+                0 => String::new(),
+                s => format!(", {s} shared"),
+            };
+            (v, format!("MoE ({n} experts, top-{k}{shared})"))
+        }
+        Kind::Repeat => unreachable!("repeat is expanded by the layout"),
+    };
+    for b in &mut blocks {
+        b.height = l.height.unwrap_or(b.height);
+        b.depth = l.depth.or(l.height).unwrap_or(b.depth);
+    }
+    if let [b] = blocks.as_mut_slice()
+        && let Some(w) = &l.width
+    {
+        b.widths.clone_from(w);
+    }
+    if let Some(b) = blocks.last_mut() {
+        b.zlabel = l
+            .label
+            .clone()
+            .or(b.zlabel.take())
+            .filter(|t| !t.is_empty());
+    }
+    let caption = if l.name.is_empty() {
+        caption
+    } else {
+        l.name.clone()
+    };
+    Ok((blocks, caption))
+}
+
+/// A placed layer.
+struct Node {
+    key: String,
+    east: f64,
+    row: f64,
+    /// Half height, cm.
+    top: f64,
+    /// Half page height incl. depth projection, cm.
+    reach: f64,
+    dims: Dims,
+    consumers: u32,
+}
+
+#[derive(Default)]
+struct Layout {
+    nodes: Vec<Node>,
+    prims: Vec<Prim>,
+    conns: Vec<Prim>,
+    /// Skip arcs as (x0, x1, y) so overlapping ones stack.
+    arcs: Vec<(f64, f64, f64)>,
+}
+
+impl Layout {
+    fn find(&self, key: &str) -> Result<usize> {
+        self.nodes
+            .iter()
+            .rposition(|n| n.key == key)
+            .ok_or_else(|| anyhow!("unknown layer reference {key:?}"))
+    }
+
+    fn place_all(&mut self, layers: &[Layer]) -> Result<()> {
+        for l in layers {
+            if l.kind == Kind::Repeat {
+                let (p0, c0) = (self.prims.len(), self.conns.len());
+                self.place_all(&l.layers)?;
+                self.frame(p0, c0, l);
+            } else {
+                self.place(l)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, l: &Layer) -> Result<()> {
+        let inputs: Vec<usize> = if l.from.is_empty() {
+            self.nodes.len().checked_sub(1).into_iter().collect()
+        } else {
+            l.from.iter().map(|k| self.find(k)).collect::<Result<_>>()?
+        };
+        let src = inputs.first().map(|&i| &self.nodes[i]);
+        let mut d = src.map(|s| s.dims).unwrap_or_default();
+        d.size = match l.kind {
+            Kind::Pool => l.size.or(d.size.map(|s| (s / 2).max(1))),
+            _ => l.size.or(d.size),
+        };
+        d.dim = l.dim.or(d.dim);
+        d.seq = l.seq.or(d.seq);
+        let (blocks, caption) = resolve(l, d)?;
+        let top = blocks.iter().map(|b| b.height).fold(0.0, f64::max) * SCALE / 2.0;
+        let front = blocks.iter().map(|b| b.depth).fold(0.0, f64::max) * SCALE / 2.0;
+        let reach = top + ZK * front;
+        let gap = l.gap.unwrap_or(match l.kind {
+            Kind::Pool | Kind::Softmax if inputs.len() <= 1 => 0.0,
+            _ => 2.0,
+        });
+        let row = l.row.unwrap_or(match src {
+            Some(s) if s.consumers > 0 && inputs.len() == 1 => {
+                s.row - f64::from(s.consumers) * (s.reach + reach + 1.2)
+            }
+            Some(s) => s.row,
+            None => 0.0,
+        });
+        let west = inputs
+            .iter()
+            .map(|&i| self.nodes[i].east + gap)
+            .reduce(f64::max)
+            .unwrap_or(0.0);
+
+        let merge = inputs.len() > 1;
+        for &i in &inputs {
+            let s = &self.nodes[i];
+            let (a, b) = ([s.east, s.row, 0.0], [west, row, 0.0]);
+            if s.row == row && gap == 0.0 && inputs.len() == 1 {
+                // attached, like PNN pools
+            } else if s.row == row {
+                self.conns.push(Prim::Connection {
+                    pts: vec![a, b],
+                    arrow: 0,
+                });
+            } else {
+                let mid = f64::midpoint(s.east, west);
+                self.conns.push(Prim::Connection {
+                    pts: vec![a, [mid, s.row, 0.0], [mid, row, 0.0], b],
+                    // merges point out of each source, so heads don't stack at the target
+                    arrow: if merge { 0 } else { 2 },
+                });
+            }
+        }
+        for k in &l.skip {
+            let j = self.find(k)?;
+            self.arc(j, west, row + top);
+        }
+        for &i in &inputs {
+            self.nodes[i].consumers += 1;
+        }
+
+        if self.nodes.is_empty()
+            && let Some(s) = d.size
+        {
+            let z = blocks.first().map_or(0.0, |b| b.depth * SCALE / 2.0);
+            let t = text(
+                [west, row, z],
+                Anchor::East,
+                0.0,
+                Font::Normal,
+                &s.to_string(),
+            );
+            self.prims.push(t);
+        }
+        let mut east = west;
+        for b in &blocks {
+            east = block(&mut self.prims, east, row, b);
+        }
+        if !caption.is_empty() {
+            self.prims.push(Prim::Text {
+                at: [f64::midpoint(west, east), row - top, front],
+                shift: (0.0, -16.0),
+                anchor: Anchor::North,
+                rotate: 0.0,
+                font: Font::Bold,
+                text: caption,
+            });
+        }
+        d.depth = blocks.last().map(|b| b.depth);
+        self.nodes.push(Node {
+            key: l.key().to_owned(),
+            east,
+            row,
+            top,
+            reach,
+            dims: d,
+            consumers: 0,
+        });
+        Ok(())
+    }
+
+    /// Residual arc from node `j`'s top over everything up to (`x`, `y_end`).
+    fn arc(&mut self, j: usize, x: f64, y_end: f64) {
+        let s = &self.nodes[j];
+        let start = [s.east, s.row + s.top, 0.0];
+        let x0 = s.east;
+        let mut y = self.nodes[j..]
+            .iter()
+            .map(|n| n.row + n.top)
+            .fold(y_end, f64::max)
+            + 0.6;
+        while self
+            .arcs
+            .iter()
+            .any(|&(a0, a1, ay)| a0 < x && x0 < a1 && (ay - y).abs() < 0.3)
+        {
+            y += 0.4;
+        }
+        self.arcs.push((x0, x, y));
+        self.conns.push(Prim::Connection {
+            pts: vec![start, [x0, y, 0.0], [x, y, 0.0], [x, y_end, 0.0]],
+            arrow: 1,
+        });
+    }
+
+    /// Dashed frame around prims since `p0` (and arcs since `c0` above them).
+    fn frame(&mut self, p0: usize, c0: usize, l: &Layer) {
+        let boxes = self.prims[p0..].iter().flat_map(|p| match p {
+            Prim::Poly { pts, .. } => pts.clone(),
+            Prim::Dashed(a, b) => vec![*a, *b],
+            _ => vec![],
+        });
+        let Some((lo, hi)) = bbox(boxes.map(page)) else {
+            return;
+        };
+        let arcs = self.conns[c0..]
+            .iter()
+            .flat_map(|c| match c {
+                Prim::Connection { pts, .. } => pts.clone(),
+                _ => vec![],
+            })
+            .map(page)
+            .filter(|&(x, _)| (lo.0..=hi.0).contains(&x));
+        let (lo, hi) = bbox(arcs.chain([lo, hi])).unwrap_or((lo, hi));
+        let (lo, hi) = ((lo.0 - 0.4, lo.1 - 1.2), (hi.0 + 0.4, hi.1 + 0.3));
+        self.prims.push(Prim::Frame { lo, hi });
+        let times = l.times.map(|n| format!("×{n}")).unwrap_or_default();
+        let label = format!("{} {times}", l.name);
+        self.prims.push(Prim::Text {
+            at: [f64::midpoint(lo.0, hi.0), hi.1, 0.0],
+            shift: (0.0, 0.0),
+            anchor: Anchor::South,
+            rotate: 0.0,
+            font: Font::Bold,
+            text: label.trim().into(),
+        });
+        // The next layer leaves from the frame edge.
+        if let Some(n) = self.nodes.last_mut() {
+            n.east = n.east.max(hi.0);
+        }
+    }
+}
+
+/// Lay layers out left to right (branches below, skips above) and emit primitives.
 ///
 /// # Errors
-/// A layer lacks the dimensions its kind needs.
+/// A layer lacks the dimensions its kind needs, or references an unknown layer.
 pub fn build(spec: &Spec) -> Result<Scene> {
-    let mut prims = Vec::new();
-    let mut conns = Vec::new();
-    let mut size: Option<u32> = None;
-    let mut prev_depth = None;
-    let mut east = 0.0;
-    for (i, l) in spec.layers.iter().enumerate() {
-        size = match l.kind {
-            Kind::Conv => l.size.or(size),
-            Kind::Pool => l.size.or(size.map(|s| (s / 2).max(1))),
-            Kind::Fc | Kind::Softmax => size,
-        };
-        let b = resolve(l, size, prev_depth)?;
-        let west = if i == 0 { 0.0 } else { east + b.gap };
-        if i > 0 && b.gap > 0.0 {
-            conns.push(Prim::Connection([east, 0.0, 0.0], [west, 0.0, 0.0]));
-        }
-        let ylabel = (i == 0).then(|| size.map(|s| s.to_string())).flatten();
-        east = block(&mut prims, west, &b, ylabel, &l.name);
-        prev_depth = Some(b.depth);
+    let mut lay = Layout::default();
+    lay.place_all(&spec.layers)?;
+    for n in lay.nodes.iter().filter(|n| n.consumers == 0) {
+        lay.conns.push(Prim::Connection {
+            pts: vec![[n.east, n.row, 0.0], [n.east + OUT_ARROW, n.row, 0.0]],
+            arrow: 0,
+        });
     }
-    if !spec.layers.is_empty() {
-        conns.push(Prim::Connection([east, 0.0, 0.0], [east + 1.5, 0.0, 0.0]));
-    }
-    prims.extend(conns);
+    let mut prims = lay.prims;
+    prims.extend(lay.conns);
     Ok(Scene { prims })
+}
+
+type Rect = ((f64, f64), (f64, f64));
+
+fn bbox(pts: impl Iterator<Item = (f64, f64)>) -> Option<Rect> {
+    pts.fold(None, |acc, (x, y)| {
+        let ((x0, y0), (x1, y1)) = acc.unwrap_or(((x, y), (x, y)));
+        Some(((x0.min(x), y0.min(y)), (x1.max(x), y1.max(y))))
+    })
 }
 
 fn poly(pts: Vec<P3>, fill: Option<(Rgb, f64)>, stroke: Rgb) -> Prim {
@@ -247,9 +573,10 @@ fn lerp(a: P3, b: P3, t: f64) -> P3 {
     [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-/// Port of PNN `Box` / `RightBandedBox`, same draw order. Returns east x.
-fn block(out: &mut Vec<Prim>, x0: f64, b: &Block, ylabel: Option<String>, caption: &str) -> f64 {
-    let (y, z) = (b.height * SCALE / 2.0, b.depth * SCALE / 2.0);
+/// Port of PNN `Box` / `RightBandedBox`, same draw order, centered on row `cy`. Returns east x.
+fn block(out: &mut Vec<Prim>, x0: f64, cy: f64, b: &Block) -> f64 {
+    let (h, z) = (b.height * SCALE / 2.0, b.depth * SCALE / 2.0);
+    let (yt, yb) = (cy + h, cy - h);
     let fill = Some((b.style.fill, b.style.opacity));
     let bandfill = b.style.band.map(|c| (c, 0.6));
     let mut k = x0;
@@ -257,24 +584,24 @@ fn block(out: &mut Vec<Prim>, x0: f64, b: &Block, ylabel: Option<String>, captio
         let l = k;
         k += w * SCALE;
         let r = k - w * SCALE / 3.0;
-        let [a, bb, c, d, e, f, g, h] = [
-            [l, y, z],
-            [l, -y, z],
-            [k, -y, z],
-            [k, y, z],
-            [k, y, -z],
-            [k, -y, -z],
-            [l, -y, -z],
-            [l, y, -z],
+        let [a, bb, c, d, e, f, g, hh] = [
+            [l, yt, z],
+            [l, yb, z],
+            [k, yb, z],
+            [k, yt, z],
+            [k, yt, -z],
+            [k, yb, -z],
+            [l, yb, -z],
+            [l, yt, -z],
         ];
         out.push(poly(vec![d, a, bb, c], fill, BLACK));
-        out.push(poly(vec![d, a, h, e], fill, BLACK));
-        out.extend([Prim::Dashed(f, g), Prim::Dashed(bb, g), Prim::Dashed(h, g)]);
+        out.push(poly(vec![d, a, hh, e], fill, BLACK));
+        out.extend([Prim::Dashed(f, g), Prim::Dashed(bb, g), Prim::Dashed(hh, g)]);
         if let (Some(bf), Some(bc)) = (bandfill, b.style.band) {
-            out.push(poly(vec![d, [r, y, z], [r, -y, z], c], Some(bf), bc));
-            out.push(poly(vec![d, [r, y, z], [r, y, -z], e], Some(bf), bc));
+            out.push(poly(vec![d, [r, yt, z], [r, yb, z], c], Some(bf), bc));
+            out.push(poly(vec![d, [r, yt, z], [r, yt, -z], e], Some(bf), bc));
             out.push(poly(vec![d, a, bb, c], None, BLACK));
-            out.push(poly(vec![d, a, h, e], None, BLACK));
+            out.push(poly(vec![d, a, hh, e], None, BLACK));
         }
         if let Some(t) = b.xlabels.get(i)
             && !t.is_empty()
@@ -282,28 +609,15 @@ fn block(out: &mut Vec<Prim>, x0: f64, b: &Block, ylabel: Option<String>, captio
             out.push(text(lerp(bb, c, 0.5), Anchor::North, 0.0, Font::Normal, t));
         }
     }
-    let east_face = vec![[k, y, z], [k, y, -z], [k, -y, -z], [k, -y, z]];
+    let east_face = vec![[k, yt, z], [k, yt, -z], [k, yb, -z], [k, yb, z]];
     out.push(poly(east_face.clone(), fill, BLACK));
     if let (Some(bf), Some(bc)) = (bandfill, b.style.band) {
         out.push(poly(east_face.clone(), Some(bf), bc));
         out.push(poly(east_face, None, BLACK));
     }
     if let Some(t) = &b.zlabel {
-        let at = lerp([k, -y, z], [k, -y, -z], ZLABEL_T);
+        let at = lerp([k, yb, z], [k, yb, -z], ZLABEL_T);
         out.push(text(at, Anchor::North, DEPTH_ANGLE, Font::Small, t));
-    }
-    if let Some(t) = ylabel {
-        out.push(text([x0, 0.0, z], Anchor::East, 0.0, Font::Normal, &t));
-    }
-    if !caption.is_empty() {
-        out.push(Prim::Text {
-            at: [(x0 + k) / 2.0, -y, z],
-            shift: (0.0, -16.0),
-            anchor: Anchor::North,
-            rotate: 0.0,
-            font: Font::Bold,
-            text: caption.into(),
-        });
     }
     k
 }
@@ -312,29 +626,125 @@ fn block(out: &mut Vec<Prim>, x0: f64, b: &Block, ylabel: Option<String>, captio
 mod tests {
     use super::*;
 
-    #[test]
-    fn vgg16_chain_layout() {
-        let spec = crate::spec::parse(include_str!("../examples/vgg16.toml")).unwrap();
-        let scene = build(&spec).unwrap();
-        let conns: Vec<_> = scene
+    fn conns(scene: &Scene) -> Vec<(Vec<P3>, usize)> {
+        scene
             .prims
             .iter()
             .filter_map(|p| match p {
-                Prim::Connection(a, b) => Some((a[0], b[0])),
+                Prim::Connection { pts, arrow } => Some((pts.clone(), *arrow)),
                 _ => None,
             })
-            .collect();
+            .collect()
+    }
+
+    fn build_toml(src: &str) -> Result<Scene> {
+        build(&crate::spec::parse(src)?)
+    }
+
+    #[test]
+    fn vgg16_chain_layout() {
+        let scene = build_toml(include_str!("../examples/vgg16.toml")).unwrap();
+        let c = conns(&scene);
         // 5 conv stages + fc6/fc7/fc8 get arrows, plus the output arrow; pools attach.
-        assert_eq!(conns.len(), 8);
+        assert_eq!(c.len(), 8);
         // conv1 (2 boxes of 2) + pool (1) = 5 units * 0.2 = 1 cm, then gap 2.
-        assert!((conns[0].0 - 1.0).abs() < 1e-9 && (conns[0].1 - 3.0).abs() < 1e-9);
-        // every arrow points right
-        assert!(conns.iter().all(|(a, b)| b > a));
+        assert!((c[0].0[0][0] - 1.0).abs() < 1e-9 && (c[0].0[1][0] - 3.0).abs() < 1e-9);
+        assert!(c.iter().all(|(p, _)| p.len() == 2 && p[1][0] > p[0][0]));
     }
 
     #[test]
     fn pool_without_size_errors() {
-        let spec = crate::spec::parse("[[layer]]\nkind = \"pool\"").unwrap();
-        assert!(build(&spec).is_err());
+        assert!(build_toml("[[layer]]\nkind = \"pool\"").is_err());
+    }
+
+    #[test]
+    fn unknown_reference_errors() {
+        let e = build_toml("[[layer]]\nkind=\"fc\"\nunits=1\nskip=[\"nope\"]").unwrap_err();
+        assert!(e.to_string().contains("nope"));
+    }
+
+    #[test]
+    fn skip_branch_and_merge() {
+        let scene = build_toml(
+            r#"
+            [[layer]]
+            kind = "conv"
+            name = "a"
+            channels = [64]
+            size = 32
+            [[layer]]
+            kind = "conv"
+            name = "b"
+            channels = [64]
+            [[layer]]
+            kind = "conv"
+            name = "c"
+            channels = [64]
+            skip = ["a"]
+            [[layer]]
+            kind = "conv"
+            name = "d"
+            from = ["a"]
+            channels = [64]
+            [[layer]]
+            kind = "fc"
+            units = 10
+            from = ["c", "d"]
+            "#,
+        )
+        .unwrap();
+        let c = conns(&scene);
+        // a→b, b→c, skip a→c (arc), a→d (elbow down), c→fc, d→fc (elbow up), output.
+        assert_eq!(c.len(), 7);
+        let arc = c.iter().find(|(_, a)| *a == 1).unwrap();
+        assert!(arc.0[1][1] > arc.0[0][1], "arc rises over the blocks");
+        let elbows: Vec<_> = c
+            .iter()
+            .filter(|(p, _)| p.len() == 4 && p[0][1] != p[3][1])
+            .collect();
+        assert_eq!(elbows.len(), 2);
+        assert!(elbows[0].0[3][1] < 0.0, "branch d sits on a row below");
+    }
+
+    #[test]
+    fn repeat_frames_and_attention_variants() {
+        let scene = build_toml(
+            r#"
+            [[layer]]
+            kind = "embed"
+            dim = 512
+            seq = 128
+            [[layer]]
+            kind = "repeat"
+            times = 6
+            [[layer.layer]]
+            kind = "attention"
+            heads = 8
+            kv_heads = 2
+            [[layer.layer]]
+            kind = "moe"
+            hidden = 1024
+            experts = 16
+            top_k = 2
+            "#,
+        )
+        .unwrap();
+        let frames = scene
+            .prims
+            .iter()
+            .filter(|p| matches!(p, Prim::Frame { .. }))
+            .count();
+        assert_eq!(frames, 1);
+        let texts: Vec<_> = scene
+            .prims
+            .iter()
+            .filter_map(|p| match p {
+                Prim::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"×6"));
+        assert!(texts.contains(&"GQA (8 q, 2 kv heads)"));
+        assert!(texts.contains(&"MoE (16 experts, top-2)"));
     }
 }

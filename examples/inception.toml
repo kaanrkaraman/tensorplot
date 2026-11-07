@@ -1,0 +1,62 @@
+# GoogLeNet inception module: four parallel branches merged by concatenation.
+[[layer]]
+kind = "conv"
+name = "input"
+id = "in"
+channels = [192]
+size = 28
+
+[[layer]]
+kind = "conv"
+name = "1x1"
+id = "a"
+channels = [64]
+relu = true
+
+[[layer]]
+kind = "conv"
+id = "b1"
+from = ["in"]
+channels = [96]
+relu = true
+
+[[layer]]
+kind = "conv"
+name = "3x3"
+id = "b"
+channels = [128]
+relu = true
+
+[[layer]]
+kind = "conv"
+id = "c1"
+from = ["in"]
+channels = [16]
+relu = true
+
+[[layer]]
+kind = "conv"
+name = "5x5"
+id = "c"
+channels = [32]
+relu = true
+
+[[layer]]
+kind = "pool"
+id = "d1"
+from = ["in"]
+gap = 2
+size = 28
+
+[[layer]]
+kind = "conv"
+name = "pool proj"
+id = "d"
+channels = [32]
+relu = true
+
+[[layer]]
+kind = "conv"
+name = "concat"
+from = ["a", "b", "c", "d"]
+channels = [256]

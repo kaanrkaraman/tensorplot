@@ -2,21 +2,26 @@
 
 use std::fmt::Write;
 
+#[cfg(feature = "cli")]
 use anyhow::{Context, Result};
 
-use crate::scene::{Anchor, EDGE, Font, P3, Prim, Rgb, Scene};
+use crate::scene::{Anchor, EDGE, Font, P3, Prim, Rgb, Scene, page};
 
 const PT_PER_CM: f64 = 28.3465;
-/// TikZ default `z={(-3.85mm,-3.85mm)}`.
-const ZK: f64 = 0.385;
 /// TikZ default node `inner sep`, 0.333em at 10pt.
 const INNER_SEP: f64 = 3.33;
 const MARGIN: f64 = 30.0;
+#[cfg(feature = "cli")]
 const PNG_ZOOM: f32 = 3.0;
 
 /// Page point in pt, y down.
-fn proj([x, y, z]: P3) -> (f64, f64) {
-    ((x - ZK * z) * PT_PER_CM, -(y - ZK * z) * PT_PER_CM)
+fn proj(p: P3) -> (f64, f64) {
+    flat(page(p))
+}
+
+/// Page cm (y up) → pt (y down).
+fn flat((x, y): (f64, f64)) -> (f64, f64) {
+    (x * PT_PER_CM, -y * PT_PER_CM)
 }
 
 fn color(Rgb(r, g, b): Rgb) -> String {
@@ -34,7 +39,12 @@ pub fn render(scene: &Scene) -> String {
     for p in &scene.prims {
         match p {
             Prim::Poly { pts, .. } => pts.iter().copied().for_each(&mut grow),
-            Prim::Dashed(a, b) | Prim::Connection(a, b) => [*a, *b].into_iter().for_each(&mut grow),
+            Prim::Connection { pts, .. } => pts.iter().copied().for_each(&mut grow),
+            Prim::Dashed(a, b) => [*a, *b].into_iter().for_each(&mut grow),
+            Prim::Frame { lo, hi } => {
+                grow([lo.0, lo.1, 0.0]);
+                grow([hi.0, hi.1, 0.0]);
+            }
             Prim::Text { at, .. } => grow(*at),
         }
     }
@@ -81,7 +91,16 @@ pub fn render(scene: &Scene) -> String {
                     r#"<line x1="{ax:.2}" y1="{ay:.2}" x2="{bx:.2}" y2="{by:.2}" stroke="black" stroke-width="0.4" stroke-dasharray="3 2" opacity="0.7"/>"#
                 );
             }
-            Prim::Connection(a, b) => connection(&mut s, proj(*a), proj(*b)),
+            Prim::Connection { pts, arrow } => connection(&mut s, pts, *arrow),
+            Prim::Frame { lo, hi } => {
+                let ((x0, y1), (x1, y0)) = (flat(*lo), flat(*hi));
+                let _ = writeln!(
+                    s,
+                    r#"<rect x="{x0:.2}" y="{y0:.2}" width="{:.2}" height="{:.2}" rx="6" fill="none" stroke="black" stroke-width="0.8" stroke-dasharray="4 3" opacity="0.6"/>"#,
+                    x1 - x0,
+                    y1 - y0
+                );
+            }
             Prim::Text {
                 at,
                 shift,
@@ -102,6 +121,7 @@ pub fn render(scene: &Scene) -> String {
                 let (tx, ty, ta) = match anchor {
                     Anchor::North => (0.0, INNER_SEP + 0.72 * size, "middle"),
                     Anchor::East => (-INNER_SEP, 0.35 * size, "end"),
+                    Anchor::South => (0.0, -INNER_SEP - 0.22 * size, "middle"),
                 };
                 let _ = writeln!(
                     s,
@@ -116,8 +136,11 @@ pub fn render(scene: &Scene) -> String {
     s
 }
 
-/// PNN `connection` + `\midarrow`: ultra thick (1.6pt) line, Stealth tip centered on it.
-fn connection(s: &mut String, (ax, ay): (f64, f64), (bx, by): (f64, f64)) {
+/// PNN `connection` + `\midarrow`: ultra thick (1.6pt) line, Stealth tip centered on
+/// segment `arrow`.
+fn connection(s: &mut String, pts: &[P3], arrow: usize) {
+    let page: Vec<(f64, f64)> = pts.iter().map(|&p| proj(p)).collect();
+    let ((ax, ay), (bx, by)) = (page[arrow], page[arrow + 1]);
     let (dx, dy) = (bx - ax, by - ay);
     let len = dx.hypot(dy).max(1e-9);
     let (ux, uy) = (dx / len, dy / len);
@@ -130,7 +153,11 @@ fn connection(s: &mut String, (ax, ay): (f64, f64), (bx, by): (f64, f64)) {
     let c = color(EDGE);
     let _ = writeln!(
         s,
-        r#"<g opacity="0.7"><line x1="{ax:.2}" y1="{ay:.2}" x2="{bx:.2}" y2="{by:.2}" stroke="{c}" stroke-width="1.6"/><polygon points="{}" fill="{c}"/></g>"#,
+        r#"<g opacity="0.7"><polyline points="{}" fill="none" stroke="{c}" stroke-width="1.6"/><polygon points="{}" fill="{c}"/></g>"#,
+        page.iter()
+            .map(|(x, y)| format!("{x:.2},{y:.2}"))
+            .collect::<Vec<_>>()
+            .join(" "),
         tip.join(" ")
     );
 }
@@ -141,12 +168,32 @@ fn escape(t: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[cfg(feature = "cli")]
+fn tree(scene: &Scene) -> Result<resvg::usvg::Tree> {
+    let mut opt = resvg::usvg::Options::default();
+    opt.fontdb_mut().load_system_fonts();
+    Ok(resvg::usvg::Tree::from_str(&render(scene), &opt)?)
+}
+
+#[cfg(feature = "cli")]
+/// Vector PDF with embedded fonts.
+///
+/// # Errors
+/// The generated SVG fails to parse or convert.
+pub fn pdf(scene: &Scene) -> Result<Vec<u8>> {
+    svg2pdf::to_pdf(
+        &tree(scene)?,
+        svg2pdf::ConversionOptions::default(),
+        svg2pdf::PageOptions::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("PDF conversion: {e}"))
+}
+
+#[cfg(feature = "cli")]
 /// # Errors
 /// The generated SVG fails to parse or the canvas is empty.
 pub fn png(scene: &Scene) -> Result<Vec<u8>> {
-    let mut opt = resvg::usvg::Options::default();
-    opt.fontdb_mut().load_system_fonts();
-    let tree = resvg::usvg::Tree::from_str(&render(scene), &opt)?;
+    let tree = tree(scene)?;
     let size = tree
         .size()
         .to_int_size()
@@ -160,5 +207,18 @@ pub fn png(scene: &Scene) -> Result<Vec<u8>> {
         resvg::tiny_skia::Transform::from_scale(PNG_ZOOM, PNG_ZOOM),
         &mut pixmap.as_mut(),
     );
-    Ok(pixmap.encode_png()?)
+    // Opaque (white background), so drop alpha; tiny-skia's own encoder compresses poorly.
+    let rgb: Vec<u8> = pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b, _]| [r, g, b])
+        .collect();
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, pixmap.width(), pixmap.height());
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_compression(png::Compression::High);
+    enc.write_header()?.write_image_data(&rgb)?;
+    Ok(out)
 }

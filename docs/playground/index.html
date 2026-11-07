@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tensorplot playground</title>
+<meta name="description" content="Neural network architecture diagrams in the browser: TOML spec, Hugging Face config.json or ONNX to SVG and TikZ.">
+<style>
+  :root {
+    --bg: #fafaf9;
+    --panel: #ffffff;
+    --text: #1c1917;
+    --muted: #78716c;
+    --line: #e7e5e4;
+    --accent: #155555;
+    --error-bg: #fef2f2;
+    --error: #b91c1c;
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0c0a09;
+      --panel: #1c1917;
+      --text: #f5f5f4;
+      --muted: #a8a29e;
+      --line: #292524;
+      --accent: #5eaaa8;
+      --error-bg: #2a1215;
+      --error: #fca5a5;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid;
+    grid-template-rows: auto 1fr;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 15px; font-weight: 600; margin: 0 8px 0 0; letter-spacing: -0.01em; }
+  h1 span { color: var(--muted); font-weight: 400; }
+  .spacer { flex: 1; }
+  select, button, label.button {
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    transition: transform 140ms var(--ease-out), border-color 140ms ease;
+  }
+  button:active, label.button:active { transform: scale(0.97); }
+  @media (hover: hover) and (pointer: fine) {
+    select:hover, button:hover, label.button:hover { border-color: var(--muted); }
+  }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) button.primary { color: #0c0a09; }
+  }
+  input[type="file"] { display: none; }
+
+  main {
+    display: grid;
+    grid-template-columns: minmax(280px, 2fr) 3fr;
+    min-height: 0;
+  }
+  .editor {
+    display: grid;
+    grid-template-rows: 1fr auto;
+    min-height: 0;
+    border-right: 1px solid var(--line);
+  }
+  textarea {
+    width: 100%;
+    height: 100%;
+    resize: none;
+    border: 0;
+    padding: 14px 16px;
+    background: var(--panel);
+    color: var(--text);
+    font: 13px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    tab-size: 2;
+    outline: none;
+  }
+  textarea:read-only { color: var(--muted); }
+  .status {
+    padding: 8px 16px;
+    font-size: 12px;
+    color: var(--muted);
+    border-top: 1px solid var(--line);
+    background: var(--panel);
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+  .status.error { background: var(--error-bg); color: var(--error); white-space: pre-wrap; }
+
+  .preview {
+    overflow: auto;
+    padding: 16px;
+    min-height: 0;
+  }
+  /* The diagram is a paper figure: always on white. */
+  .paper {
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px;
+    transition: opacity 150ms ease;
+  }
+  .paper.stale { opacity: 0.45; }
+  .paper svg { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+
+  @media (max-width: 760px) {
+    main { grid-template-columns: 1fr; grid-template-rows: 45vh auto; }
+    .editor { border-right: 0; border-bottom: 1px solid var(--line); }
+    .preview { overflow: visible; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>tensorplot <span>playground</span></h1>
+  <select id="example" aria-label="Example">
+    <option value="examples/vgg16.toml">VGG16</option>
+    <option value="examples/resnet18.toml">ResNet-18 (skips)</option>
+    <option value="examples/inception.toml">Inception (branches)</option>
+    <option value="examples/llama3-8b.toml" selected>Llama 3 8B</option>
+    <option value="examples/hf/deepseek-v3.json">DeepSeek-V3 config.json</option>
+    <option value="examples/hf/mixtral-8x7b.json">Mixtral 8x7B config.json</option>
+    <option value="examples/onnx/tiny-resnet.onnx">Tiny ResNet .onnx</option>
+  </select>
+  <label class="button" for="file">Open file…</label>
+  <input id="file" type="file" accept=".toml,.json,.onnx">
+  <span class="spacer"></span>
+  <button id="dl-tex" type="button">TikZ</button>
+  <button id="dl-snippet" type="button">TikZ snippet</button>
+  <button id="dl-svg" type="button" class="primary">Download SVG</button>
+</header>
+<main>
+  <section class="editor">
+    <textarea id="src" spellcheck="false" aria-label="Spec"></textarea>
+    <div id="status" class="status" role="status">Loading…</div>
+  </section>
+  <section class="preview">
+    <div id="paper" class="paper"></div>
+  </section>
+</main>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const wasm = (await WebAssembly.instantiate(await (await fetch("tensorplot.wasm")).arrayBuffer())).instance.exports;
+
+// See src/wasm.rs for the protocol.
+const KIND = { toml: 0, json: 1, onnx: 2 };
+function render(bytes, kind, format) {
+  const p = wasm.buffer(bytes.length); // may grow memory: view the buffer after
+  new Uint8Array(wasm.memory.buffer, p, bytes.length).set(bytes);
+  const n = wasm.render(kind, format);
+  const out = new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, wasm.buffer_ptr(), Math.abs(n)));
+  return { ok: n >= 0, out };
+}
+
+let doc = { name: "", kind: KIND.toml, binary: null };
+const bytes = () => doc.binary ?? new TextEncoder().encode($("src").value);
+
+function update() {
+  const { ok, out } = render(bytes(), doc.kind, 0);
+  $("status").classList.toggle("error", !ok);
+  $("paper").classList.toggle("stale", !ok);
+  if (ok) {
+    $("paper").innerHTML = out;
+    $("status").textContent = doc.binary ? `${doc.name}: binary ONNX model, read-only` : doc.name;
+  } else {
+    $("status").textContent = out;
+  }
+}
+
+function load(name, data) {
+  const ext = name.split(".").pop();
+  doc = { name, kind: KIND[ext] ?? KIND.toml, binary: ext === "onnx" ? new Uint8Array(data) : null };
+  $("src").readOnly = !!doc.binary;
+  $("src").value = doc.binary ? `# ${name}\n# ONNX is binary; layers are read from the graph.` : new TextDecoder().decode(data);
+  update();
+}
+
+async function loadUrl(url) {
+  load(url.split("/").pop(), await (await fetch(url)).arrayBuffer());
+}
+
+let frame = 0;
+$("src").addEventListener("input", () => {
+  cancelAnimationFrame(frame);
+  frame = requestAnimationFrame(update);
+});
+$("src").addEventListener("keydown", (e) => {
+  if (e.key !== "Tab" || e.shiftKey || $("src").readOnly) return;
+  e.preventDefault();
+  document.execCommand("insertText", false, "  ");
+});
+$("example").addEventListener("change", (e) => loadUrl(e.target.value));
+$("file").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  if (f) load(f.name, await f.arrayBuffer());
+  e.target.value = "";
+});
+
+function download(format, ext, type) {
+  const { ok, out } = render(bytes(), doc.kind, format);
+  if (!ok) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([out], { type }));
+  a.download = (doc.name.replace(/\.[^.]+$/, "") || "diagram") + ext;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+$("dl-svg").addEventListener("click", () => download(0, ".svg", "image/svg+xml"));
+$("dl-tex").addEventListener("click", () => download(1, ".tex", "application/x-tex"));
+$("dl-snippet").addEventListener("click", () => download(2, ".tikz.tex", "application/x-tex"));
+
+await loadUrl($("example").value);
+</script>
+</body>
+</html>

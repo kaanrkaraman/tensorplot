@@ -1,0 +1,87 @@
+# ResNet-18: residual blocks as skip arcs. Each skip adds a layer's output to the next one's input.
+[[layer]]
+kind = "conv"
+name = "conv1"
+channels = [64]
+size = 112
+relu = true
+
+[[layer]]
+kind = "pool"
+id = "pool1"
+
+[[layer]]
+kind = "conv"
+id = "b1"
+channels = [64, 64]
+relu = true
+
+[[layer]]
+kind = "conv"
+name = "layer1"
+id = "b2"
+channels = [64, 64]
+relu = true
+skip = ["pool1"]
+
+[[layer]]
+kind = "conv"
+id = "b3"
+channels = [128, 128]
+size = 28
+relu = true
+skip = ["b1"]
+
+[[layer]]
+kind = "conv"
+name = "layer2"
+id = "b4"
+channels = [128, 128]
+relu = true
+skip = ["b2"]
+
+[[layer]]
+kind = "conv"
+id = "b5"
+channels = [256, 256]
+size = 14
+relu = true
+skip = ["b3"]
+
+[[layer]]
+kind = "conv"
+name = "layer3"
+id = "b6"
+channels = [256, 256]
+relu = true
+skip = ["b4"]
+
+[[layer]]
+kind = "conv"
+id = "b7"
+channels = [512, 512]
+size = 7
+relu = true
+skip = ["b5"]
+
+[[layer]]
+kind = "conv"
+name = "layer4"
+id = "b8"
+channels = [512, 512]
+relu = true
+skip = ["b6"]
+
+[[layer]]
+kind = "pool"
+name = "avgpool"
+skip = ["b7"]
+gap = 2
+
+[[layer]]
+kind = "fc"
+name = "fc"
+units = 1000
+
+[[layer]]
+kind = "softmax"

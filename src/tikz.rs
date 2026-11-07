@@ -16,6 +16,8 @@ fn escape(t: &str) -> String {
     t.chars()
         .map(|ch| match ch {
             '&' | '%' | '$' | '#' | '_' | '{' | '}' => format!("\\{ch}"),
+            '×' => "$\\times$".into(),
+            '…' => "\\dots{}".into(),
             _ => ch.to_string(),
         })
         .collect()
@@ -53,15 +55,26 @@ pub fn render(scene: &Scene, snippet: bool) -> String {
                     p(*b)
                 )
             }
-            Prim::Connection(a, b) => {
+            Prim::Connection { pts, arrow } => {
                 let e = c(EDGE);
-                writeln!(
-                    s,
-                    "\\draw[ultra thick, draw={e}, opacity=0.7] {} -- node[sloped, allow upside down] {{\\tikz \\draw[-Stealth, line width=0.8mm, draw={e}] (-0.3,0) -- ++(0.3,0);}} {};",
-                    p(*a),
-                    p(*b)
-                )
+                let mut path = p(pts[0]);
+                for (i, &q) in pts.iter().enumerate().skip(1) {
+                    path.push_str(" -- ");
+                    if i == arrow + 1 {
+                        let _ = write!(
+                            path,
+                            "node[sloped, allow upside down] {{\\tikz \\draw[-Stealth, line width=0.8mm, draw={e}] (-0.3,0) -- ++(0.3,0);}} "
+                        );
+                    }
+                    path.push_str(&p(q));
+                }
+                writeln!(s, "\\draw[ultra thick, draw={e}, opacity=0.7] {path};")
             }
+            Prim::Frame { lo, hi } => writeln!(
+                s,
+                "\\draw[densely dashed, thick, rounded corners=6pt, opacity=0.6] ({:.3},{:.3}) rectangle ({:.3},{:.3});",
+                lo.0, lo.1, hi.0, hi.1
+            ),
             Prim::Text {
                 at,
                 shift,
@@ -73,6 +86,7 @@ pub fn render(scene: &Scene, snippet: bool) -> String {
                 let anchor = match anchor {
                     Anchor::North => "north",
                     Anchor::East => "east",
+                    Anchor::South => "south",
                 };
                 let font = match font {
                     Font::Normal => "",
