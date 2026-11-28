@@ -44,6 +44,8 @@ pub enum Anchor {
     South,
     /// Text sits above and ends left of the point.
     SouthEast,
+    /// Text sits above and starts right of the point.
+    SouthWest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,10 +94,79 @@ const ZLABEL_T: f64 = 0.4537;
 const DEPTH_ANGLE: f64 = 45.0;
 /// TeX points per cm.
 pub const PT_PER_CM: f64 = 28.3465;
+/// TikZ default node `inner sep`, 0.333em at 10pt.
+pub const INNER_SEP: f64 = 3.33;
 /// Rough width of a 10pt Latin Modern digit/letter, pt.
 const CHAR_PT: f64 = 5.0;
 /// Output arrow length after sink layers, cm.
 const OUT_ARROW: f64 = 1.5;
+
+fn char_pt(font: Font) -> f64 {
+    match font {
+        Font::Bold => 5.8,
+        Font::Small => 4.8,
+        Font::Normal => 5.3,
+    }
+}
+
+fn caption_half_w_cm(caption: &str) -> f64 {
+    if caption.is_empty() {
+        0.0
+    } else {
+        caption.chars().count() as f64 * char_pt(Font::Bold) / 2.0 / PT_PER_CM
+    }
+}
+
+/// Conservative page-space bounding box of a `Prim::Text` in cm (y up).
+#[must_use]
+pub(crate) fn text_bbox_cm(
+    at: P3,
+    shift: (f64, f64),
+    anchor: Anchor,
+    rotate: f64,
+    font: Font,
+    text: &str,
+) -> ((f64, f64), (f64, f64)) {
+    let (px, py) = page(at);
+    let (ox, oy) = (px * PT_PER_CM + shift.0, py * PT_PER_CM + shift.1);
+    let size = if font == Font::Small { 9.0 } else { 10.0 };
+    let w = text.chars().count() as f64 * char_pt(font);
+    let (lx0, lx1, ly0, ly1) = match anchor {
+        Anchor::North => (
+            -w / 2.0,
+            w / 2.0,
+            -INNER_SEP - size,
+            -INNER_SEP + 0.15 * size,
+        ),
+        Anchor::East => (-INNER_SEP - w, -INNER_SEP, -0.63 * size, 0.50 * size),
+        Anchor::South => (
+            -w / 2.0,
+            w / 2.0,
+            INNER_SEP - 0.06 * size,
+            INNER_SEP + 1.07 * size,
+        ),
+        Anchor::SouthEast => (
+            -INNER_SEP - w,
+            -INNER_SEP,
+            INNER_SEP - 0.06 * size,
+            INNER_SEP + 1.07 * size,
+        ),
+        Anchor::SouthWest => (
+            INNER_SEP,
+            INNER_SEP + w,
+            INNER_SEP - 0.06 * size,
+            INNER_SEP + 1.07 * size,
+        ),
+    };
+    let (sin, cos) = rotate.to_radians().sin_cos();
+    let corners = [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)].map(|(lx, ly)| {
+        (
+            (ox + lx * cos - ly * sin) / PT_PER_CM,
+            (oy + lx * sin + ly * cos) / PT_PER_CM,
+        )
+    });
+    bbox(corners.into_iter()).unwrap_or(((px, py), (px, py)))
+}
 
 struct Style {
     fill: Rgb,
@@ -248,7 +319,7 @@ fn resolve(l: &Layer, d: Dims) -> Result<(Vec<Block>, String)> {
             };
             v.push(Block::new(heads_w(kv), t, deep, KEY, 0.4).x("K"));
             v.push(Block::new(heads_w(kv), t, deep, VALUE, 0.4).x("V"));
-            let mut o = Block::new(1.0, t, deep, QUERY, 0.6).x("O");
+            let mut o = Block::new(1.5, t, deep, QUERY, 0.6).x("O");
             o.zlabel = d.seq.map(|s| s.to_string());
             v.push(o);
             (v, caption)
@@ -327,7 +398,10 @@ fn resolve(l: &Layer, d: Dims) -> Result<(Vec<Block>, String)> {
 /// A placed layer.
 struct Node {
     key: String,
+    west: f64,
     east: f64,
+    /// Outgoing arrow start X (advances past an enclosing repeat frame's right border).
+    exit_x: f64,
     row: f64,
     /// Half height, cm.
     top: f64,
@@ -350,8 +424,12 @@ struct Layout {
     texts: Vec<Prim>,
     /// Finished repeat frames (page cm), so later arcs crossing them clear the label.
     frames: Vec<Rect>,
+    /// Repeat frame bounds paired with their title index in `texts`.
+    frame_titles: Vec<(Rect, usize)>,
     /// The next layer crosses a frame edge, so it needs a lane clear of both boxes.
     crossing: bool,
+    /// True when the next layer is the first layer inside a repeat frame.
+    entering_frame: bool,
     /// Consumer count per layer, in placement order (from a pre-pass).
     fanout: Vec<u32>,
     /// Skip arcs as (x0, x1, y) so overlapping ones stack.
@@ -369,10 +447,12 @@ impl Layout {
     fn place_all(&mut self, layers: &[Layer]) -> Result<()> {
         for l in layers {
             if l.kind == Kind::Repeat {
-                let (p0, c0) = (self.prims.len(), self.conns.len());
+                let (p0, c0, t0) = (self.prims.len(), self.conns.len(), self.texts.len());
                 self.crossing = true;
+                self.entering_frame = true;
                 self.place_all(&l.layers)?;
-                self.frame(p0, c0, l);
+                self.entering_frame = false;
+                self.frame(p0, c0, t0, l);
                 self.crossing = true;
             } else {
                 self.place(l)?;
@@ -397,9 +477,13 @@ impl Layout {
         d.dim = l.dim.or(d.dim);
         d.seq = l.seq.or(d.seq);
         let (blocks, caption) = resolve(l, d)?;
+        let box_w: f64 = blocks.iter().flat_map(|b| &b.widths).sum::<f64>() * SCALE;
         let top = blocks.iter().map(|b| b.height).fold(0.0, f64::max) * SCALE / 2.0;
         let front = blocks.iter().map(|b| b.depth).fold(0.0, f64::max) * SCALE / 2.0;
         let reach = top + ZK * front;
+        let cap_hw = caption_half_w_cm(&caption);
+        // Furthest left page extent of this layer (front face or centered caption).
+        let left_overhang = (ZK * front).max(ZK * front + cap_hw - box_w / 2.0 + 0.25);
         let gap = l.gap.unwrap_or(match l.kind {
             Kind::Pool | Kind::Softmax if inputs.len() <= 1 => 0.0,
             _ => 2.0,
@@ -411,32 +495,42 @@ impl Layout {
             Some(s) => s.row,
             None => 0.0,
         });
-        // Row changes need a lane clear of both boxes' projected depth.
+        // Row changes, branches and frame crossings need a lane clear of both boxes and captions.
         let west = inputs
             .iter()
             .map(|&i| {
                 let s = &self.nodes[i];
+                let s_back = s.exit_x.max(s.east + ZK * s.front);
                 if s.row == row && self.fanout[i] < 2 && !self.crossing {
-                    s.east + gap
+                    s.exit_x + gap
                 } else {
-                    (s.east + gap).max(s.east + ZK * (s.front + front) + 1.0)
+                    let pad = if self.entering_frame { 1.15 } else { 1.0 };
+                    (s.exit_x + gap).max(s_back + left_overhang + pad)
                 }
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
-        // One shared vertical per layer, right of every source's back face.
+        // One shared vertical per branching source or merge, right of every source's back face.
         let lane = inputs
             .iter()
-            .map(|&i| self.nodes[i].east + ZK * self.nodes[i].front)
+            .map(|&i| {
+                let s = &self.nodes[i];
+                s.exit_x.max(s.east + ZK * s.front)
+            })
             .fold(f64::MIN, f64::max);
-        let mid = f64::midpoint(lane, west - ZK * front);
+        let merge = inputs.len() > 1;
+        let mid = if merge {
+            f64::midpoint(lane, west - left_overhang)
+        } else {
+            lane + 0.5
+        };
 
         self.crossing = false;
-        let merge = inputs.len() > 1;
+        self.entering_frame = false;
         let attached = gap == 0.0 && !merge && src.is_some_and(|s| s.row == row);
         for &i in &inputs {
             let s = &self.nodes[i];
-            let (a, b) = ([s.east, s.row, 0.0], [west, row, 0.0]);
+            let (a, b) = ([s.exit_x, s.row, 0.0], [west, row, 0.0]);
             if attached {
                 continue;
             }
@@ -453,8 +547,11 @@ impl Layout {
                 });
             }
         }
-        for k in &l.skip {
-            let j = self.find(k)?;
+        // Shortest skips first so nested arcs stack cleanly without crossing.
+        let mut skips: Vec<usize> = l.skip.iter().map(|k| self.find(k)).collect::<Result<_>>()?;
+        skips.sort_unstable_by(|a, b| b.cmp(a));
+        skips.dedup();
+        for j in skips {
             self.arc(j, west, row + top);
         }
         for &i in &inputs {
@@ -506,7 +603,9 @@ impl Layout {
         d.depth = blocks.last().map(|b| b.depth);
         self.nodes.push(Node {
             key: l.key().to_owned(),
+            west,
             east,
+            exit_x: east,
             row,
             top,
             reach,
@@ -523,9 +622,11 @@ impl Layout {
         let s = &self.nodes[j];
         let start = [s.east, s.row + s.top, 0.0];
         let x0 = s.east;
-        // clear the back faces, which the depth projection lifts by ZK * front
-        let mut y = self.nodes[j..]
+        // clear every box whose projected span overlaps [x0, x] (incl. an attached taller predecessor)
+        let mut y = self
+            .nodes
             .iter()
+            .filter(|n| n.east + ZK * n.front > x0 - 1e-6 && n.west - ZK * n.front < x + 1e-6)
             .map(|n| n.row + n.reach)
             .fold(y_end, f64::max)
             + 0.4;
@@ -550,14 +651,15 @@ impl Layout {
         });
     }
 
-    /// Dashed frame around prims since `p0` (and arcs since `c0` above them).
-    fn frame(&mut self, p0: usize, c0: usize, l: &Layer) {
+    /// Dashed frame around prims since `p0`, arcs since `c0`, and labels since `t0`.
+    fn frame(&mut self, p0: usize, c0: usize, t0: usize, l: &Layer) {
         let boxes = self.prims[p0..].iter().flat_map(|p| match p {
-            Prim::Poly { pts, .. } => pts.clone(),
-            Prim::Dashed(a, b) => vec![*a, *b],
+            Prim::Poly { pts, .. } => pts.iter().copied().map(page).collect(),
+            Prim::Dashed(a, b) => vec![page(*a), page(*b)],
+            Prim::Frame { lo, hi } => vec![*lo, *hi],
             _ => vec![],
         });
-        let Some((lo, hi)) = bbox(boxes.map(page)) else {
+        let Some((lo, hi)) = bbox(boxes) else {
             return;
         };
         let arcs = self.conns[c0..]
@@ -568,14 +670,29 @@ impl Layout {
             })
             .map(page)
             .filter(|&(x, _)| (lo.0..=hi.0).contains(&x));
-        let (lo, hi) = bbox(arcs.chain([lo, hi])).unwrap_or((lo, hi));
-        let (lo, hi) = ((lo.0 - 0.4, lo.1 - 1.2), (hi.0 + 0.4, hi.1 + 0.3));
+        let texts = self.texts[t0..].iter().flat_map(|t| match t {
+            Prim::Text {
+                at,
+                shift,
+                anchor,
+                rotate,
+                font,
+                text,
+            } => {
+                let (tlo, thi) = text_bbox_cm(*at, *shift, *anchor, *rotate, *font, text);
+                vec![tlo, thi]
+            }
+            _ => vec![],
+        });
+        let (lo, hi) = bbox(arcs.chain(texts).chain([lo, hi])).unwrap_or((lo, hi));
+        let (lo, hi) = ((lo.0 - 0.35, lo.1 - 0.35), (hi.0 + 0.35, hi.1 + 0.35));
         self.prims.push(Prim::Frame { lo, hi });
         self.frames.push((lo, hi));
         let times = l.times.map(|n| format!("×{n}")).unwrap_or_default();
         let label = format!("{} {times}", l.name);
+        let tidx = self.texts.len();
         self.texts.push(Prim::Text {
-            // top-right: arcs rise from attention mid-frame and would cross a centered title
+            // top-right by default; relocated in `build` if a vertical skip arc crosses it
             at: [hi.0, hi.1, 0.0],
             shift: (0.0, 0.0),
             anchor: Anchor::SouthEast,
@@ -583,8 +700,52 @@ impl Layout {
             font: Font::Bold,
             text: label.trim().into(),
         });
+        self.frame_titles.push(((lo, hi), tidx));
         if let Some(n) = self.nodes.last_mut() {
-            n.east = n.east.max(hi.0);
+            n.exit_x = n.exit_x.max(hi.0);
+        }
+    }
+}
+
+/// Relocate any repeat-frame title crossed by a vertical skip arc riser.
+fn place_frame_titles(lay: &mut Layout) {
+    let verts: Vec<(f64, f64, f64)> = lay
+        .conns
+        .iter()
+        .flat_map(|c| match c {
+            Prim::Connection { pts, .. } => pts
+                .windows(2)
+                .filter_map(|w| {
+                    let (a, b) = (page(w[0]), page(w[1]));
+                    ((a.0 - b.0).abs() < 1e-6).then_some((a.0, a.1.min(b.1), a.1.max(b.1)))
+                })
+                .collect::<Vec<_>>(),
+            _ => vec![],
+        })
+        .collect();
+    for &((lo, hi), tidx) in &lay.frame_titles {
+        let Prim::Text {
+            at, anchor, text, ..
+        } = &mut lay.texts[tidx]
+        else {
+            continue;
+        };
+        let w = 2.0 * caption_half_w_cm(text) + 2.0 * INNER_SEP / PT_PER_CM;
+        let hits = |x0: f64, x1: f64| {
+            verts.iter().any(|&(vx, vy0, vy1)| {
+                vx >= x0 - 0.15 && vx <= x1 + 0.15 && vy0 < hi.1 + 0.6 && vy1 > hi.1
+            })
+        };
+        if !hits(hi.0 - w, hi.0) {
+            continue;
+        }
+        let mid = f64::midpoint(lo.0, hi.0);
+        if !hits(lo.0, lo.0 + w) {
+            *at = [lo.0, hi.1, 0.0];
+            *anchor = Anchor::SouthWest;
+        } else if !hits(mid - w / 2.0, mid + w / 2.0) {
+            *at = [mid, hi.1, 0.0];
+            *anchor = Anchor::South;
         }
     }
 }
@@ -599,9 +760,10 @@ pub fn build(spec: &Spec) -> Result<Scene> {
         ..Layout::default()
     };
     lay.place_all(&spec.layers)?;
+    place_frame_titles(&mut lay);
     for n in lay.nodes.iter().filter(|n| n.consumers == 0) {
         lay.conns.push(Prim::Connection {
-            pts: vec![[n.east, n.row, 0.0], [n.east + OUT_ARROW, n.row, 0.0]],
+            pts: vec![[n.exit_x, n.row, 0.0], [n.exit_x + OUT_ARROW, n.row, 0.0]],
             arrow: 0,
         });
     }
@@ -879,5 +1041,241 @@ mod tests {
         assert!(texts.contains(&"×6"));
         assert!(texts.contains(&"GQA (8 q, 2 kv heads)"));
         assert!(texts.contains(&"MoE (16 experts, top-2)"));
+    }
+
+    #[test]
+    fn repeat_frame_encloses_captions_and_nested_frames() {
+        let scene = build_toml(include_str!("../examples/llama3-8b.toml")).unwrap();
+        let (flo, fhi) = scene
+            .prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Frame { lo, hi } => Some((*lo, *hi)),
+                _ => None,
+            })
+            .unwrap();
+        // First RMSNorm caption sits inside the decoder repeat frame.
+        let norm = scene
+            .prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Text {
+                    at,
+                    shift,
+                    anchor,
+                    rotate,
+                    font,
+                    text,
+                } if text == "RMSNorm" => {
+                    Some(text_bbox_cm(*at, *shift, *anchor, *rotate, *font, text))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            flo.0 < norm.0.0,
+            "frame left {flo:?} clears RMSNorm {norm:?}"
+        );
+        assert!(
+            fhi.0 > norm.1.0,
+            "frame right {fhi:?} clears RMSNorm {norm:?}"
+        );
+        assert!(
+            flo.1 < norm.0.1,
+            "frame bottom {flo:?} clears RMSNorm {norm:?}"
+        );
+
+        // Nested repeat frame encloses inner repeat frame.
+        let nested = build_toml(
+            r#"
+            [[layer]]
+            kind = "repeat"
+            name = "outer"
+            times = 2
+            [[layer.layer]]
+            kind = "repeat"
+            name = "inner"
+            times = 3
+            [[layer.layer.layer]]
+            kind = "conv"
+            channels = [64]
+            size = 16
+            "#,
+        )
+        .unwrap();
+        let frames: Vec<_> = nested
+            .prims
+            .iter()
+            .filter_map(|p| match p {
+                Prim::Frame { lo, hi } => Some((*lo, *hi)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert!(frames[1].0.0 < frames[0].0.0 && frames[1].1.0 > frames[0].1.0);
+        assert!(frames[1].0.1 < frames[0].0.1 && frames[1].1.1 > frames[0].1.1);
+    }
+
+    #[test]
+    fn post_repeat_skip_arc_starts_at_box_not_frame() {
+        let spec = crate::hf::parse(include_str!("../examples/hf/deepseek-v3.json")).unwrap();
+        let scene = build(&spec).unwrap();
+        let frames: Vec<_> = scene
+            .prims
+            .iter()
+            .filter_map(|p| match p {
+                Prim::Frame { lo, hi } => Some((*lo, *hi)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 2);
+        let dense_frame = frames[0];
+        let moe_frame = frames[1];
+        assert!(
+            moe_frame.0.0 > dense_frame.1.0 + 0.5,
+            "adjacent repeat frames do not collide"
+        );
+        // Every arc crossing out of dense_frame starts inside dense_frame (on a box) and clears its top.
+        for (pts, _) in conns(&scene).into_iter().filter(|(_, a)| *a == 1) {
+            let (x0, x1, y) = (pts[0][0], pts[3][0], pts[1][1]);
+            if x0 < dense_frame.1.0 && x1 > dense_frame.1.0 {
+                assert!(y > dense_frame.1.1 + 0.5, "arc clears dense frame label");
+            }
+            assert!(
+                (x0 - dense_frame.1.0).abs() > 0.1,
+                "arc must not start floating on frame border"
+            );
+        }
+        // Dense decoder title should not be crossed by any vertical arc riser.
+        let (tlo, thi) = scene
+            .prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Text {
+                    at,
+                    shift,
+                    anchor,
+                    rotate,
+                    font,
+                    text,
+                } if text == "dense decoder ×3" => {
+                    Some(text_bbox_cm(*at, *shift, *anchor, *rotate, *font, text))
+                }
+                _ => None,
+            })
+            .unwrap();
+        for (pts, _) in conns(&scene) {
+            for w in pts.windows(2) {
+                let (a, b) = (page(w[0]), page(w[1]));
+                if (a.0 - b.0).abs() < 1e-6 {
+                    let crosses = a.0 >= tlo.0
+                        && a.0 <= thi.0
+                        && a.1.min(b.1) < thi.1
+                        && a.1.max(b.1) > tlo.1;
+                    assert!(
+                        !crosses,
+                        "vertical arc at x={} crosses dense decoder title",
+                        a.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skip_arc_clears_taller_predecessor() {
+        let scene = build_toml(include_str!("../examples/resnet18.toml")).unwrap();
+        let conv1_top = side(112) * SCALE / 2.0 * (1.0 + ZK);
+        let first_arc = conns(&scene).into_iter().find(|(_, a)| *a == 1).unwrap();
+        assert!(
+            first_arc.0[1][1] > conv1_top,
+            "first skip arc y={} clears conv1 top={conv1_top}",
+            first_arc.0[1][1]
+        );
+    }
+
+    #[test]
+    fn multi_skip_arcs_nest_without_crossing() {
+        let scene = build_toml(
+            r#"
+            [[layer]]
+            kind = "conv"
+            id = "x0"
+            channels = [64]
+            size = 32
+            [[layer]]
+            kind = "conv"
+            id = "x1"
+            channels = [32]
+            [[layer]]
+            kind = "conv"
+            id = "x2"
+            channels = [32]
+            [[layer]]
+            kind = "conv"
+            id = "t"
+            channels = [128]
+            skip = ["x0", "x1", "x2"]
+            "#,
+        )
+        .unwrap();
+        let mut arcs: Vec<(f64, f64)> = conns(&scene)
+            .into_iter()
+            .filter(|(_, a)| *a == 1)
+            .map(|(pts, _)| (pts[3][0] - pts[0][0], pts[1][1]))
+            .collect();
+        assert_eq!(arcs.len(), 3);
+        arcs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(arcs[0].1 < arcs[1].1 && arcs[1].1 < arcs[2].1);
+    }
+
+    #[test]
+    fn branch_lane_clears_wide_target_caption() {
+        let scene = build_toml(
+            r#"
+            [[layer]]
+            kind = "norm"
+            id = "src"
+            dim = 768
+            seq = 197
+            [[layer]]
+            kind = "fc"
+            name = "Classification Head (1000 classes)"
+            from = ["src"]
+            units = 1000
+            [[layer]]
+            kind = "fc"
+            name = "BBox Head"
+            from = ["src"]
+            units = 4
+            "#,
+        )
+        .unwrap();
+        let elbow_x = conns(&scene)
+            .into_iter()
+            .find_map(|(pts, _)| (pts.len() == 4 && pts[0][1] != pts[3][1]).then_some(pts[1][0]))
+            .unwrap();
+        let cap = scene
+            .prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Text {
+                    at,
+                    shift,
+                    anchor,
+                    rotate,
+                    font,
+                    text,
+                } if text == "Classification Head (1000 classes)" => {
+                    Some(text_bbox_cm(*at, *shift, *anchor, *rotate, *font, text))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            elbow_x < cap.0.0,
+            "branch lane {elbow_x} stays left of caption {:?}",
+            cap.0
+        );
     }
 }

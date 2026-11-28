@@ -41,3 +41,38 @@ pub fn render(src: &[u8], input: Input, output: Output) -> anyhow::Result<String
         Output::TikzSnippet => tikz::render(&scene, true),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_all_inputs_and_outputs() {
+        let cases: &[(&[u8], Input)] = &[
+            (include_bytes!("../examples/vgg16.toml"), Input::Toml),
+            (
+                include_bytes!("../examples/hf/llama3-8b.json"),
+                Input::HfJson,
+            ),
+            (
+                include_bytes!("../examples/onnx/tiny-resnet.onnx"),
+                Input::Onnx,
+            ),
+        ];
+        for &(src, input) in cases {
+            assert!(
+                render(src, input, Output::Svg)
+                    .unwrap()
+                    .starts_with("<svg ")
+            );
+            assert!(
+                render(src, input, Output::Tikz)
+                    .unwrap()
+                    .contains("\\documentclass")
+            );
+            let snip = render(src, input, Output::TikzSnippet).unwrap();
+            assert!(snip.contains("\\begin{tikzpicture}") && !snip.contains("\\documentclass"));
+        }
+        assert!(render(&[0xff, 0xfe], Input::Toml, Output::Svg).is_err());
+    }
+}

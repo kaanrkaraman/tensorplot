@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tensorplot-rs"
+dynamic = ["version"]
+description = "Neural network architecture diagrams for papers — CNNs to LLMs (TikZ, SVG, PNG, PDF)."
+readme = "README.md"
+authors = [{ name = "Recep Kaan Karaman", email = "kaanrkaraman@gmail.com" }]
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+keywords = ["neural-network", "diagram", "tikz", "svg", "pdf", "llm", "onnx", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+
+[project.urls]
+Homepage = "https://github.com/kaanrkaraman/tensorplot"
+Repository = "https://github.com/kaanrkaraman/tensorplot"
+Issues = "https://github.com/kaanrkaraman/tensorplot/issues"
+
+[tool.maturin]
+bindings = "bin"
+strip = true

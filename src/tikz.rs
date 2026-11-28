@@ -16,6 +16,9 @@ fn escape(t: &str) -> String {
     t.chars()
         .map(|ch| match ch {
             '&' | '%' | '$' | '#' | '_' | '{' | '}' => format!("\\{ch}"),
+            '\\' => "\\textbackslash{}".into(),
+            '^' => "\\textasciicircum{}".into(),
+            '~' => "\\textasciitilde{}".into(),
             '×' => "$\\times$".into(),
             '…' => "\\dots{}".into(),
             _ => ch.to_string(),
@@ -88,6 +91,7 @@ pub fn render(scene: &Scene, snippet: bool) -> String {
                     Anchor::East => "east",
                     Anchor::South => "south",
                     Anchor::SouthEast => "south east",
+                    Anchor::SouthWest => "south west",
                 };
                 let font = match font {
                     Font::Normal => "",
@@ -110,4 +114,33 @@ pub fn render(scene: &Scene, snippet: bool) -> String {
         s.push_str("\\end{document}\n");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Anchor, Font, Prim, Scene};
+
+    #[test]
+    fn standalone_vs_snippet_and_latex_escaping() {
+        let scene = Scene {
+            prims: vec![Prim::Text {
+                at: [1.0, 2.0, 0.0],
+                shift: (0.0, -16.0),
+                anchor: Anchor::North,
+                rotate: 0.0,
+                font: Font::Bold,
+                text: r"a_b & c% $1 #2 {x} \y^2 ~3 ×4 …".into(),
+            }],
+        };
+        let full = render(&scene, false);
+        assert!(full.contains("\\documentclass"));
+        assert!(full.contains("\\end{document}"));
+        let snip = render(&scene, true);
+        assert!(!snip.contains("\\documentclass"));
+        assert!(snip.contains("\\begin{tikzpicture}"));
+        assert!(snip.contains(
+            r"a\_b \& c\% \$1 \#2 \{x\} \textbackslash{}y\textasciicircum{}2 \textasciitilde{}3 $\times$4 \dots{}"
+        ));
+    }
 }

@@ -4,19 +4,28 @@ Neural network architecture diagrams for papers — CNNs to LLMs.
 Inspired by [PlotNeuralNet](https://github.com/HarisIqbal88/PlotNeuralNet) (MIT), rewritten in Rust,
 same visual style, no LaTeX required (but TikZ output when you want it).
 
-![VGG16](docs/vgg16.png)
-![DeepSeek-V3 from its config.json](docs/deepseek-v3.png)
+![VGG16](https://raw.githubusercontent.com/kaanrkaraman/tensorplot/master/docs/vgg16.png)
+![DeepSeek-V3 from its config.json](https://raw.githubusercontent.com/kaanrkaraman/tensorplot/master/docs/deepseek-v3.png)
+
+## Install
+
+```sh
+cargo install tensorplot-rs       # crates.io
+uv tool install tensorplot-rs     # PyPI (or: pip install tensorplot-rs)
+```
+
+Both install the `tensorplot` CLI binary.
 
 ## Usage
 
 ```sh
-cargo run -- examples/vgg16.toml -o vgg16.svg              # SVG
-cargo run -- examples/vgg16.toml -o vgg16.png              # PNG
-cargo run -- examples/vgg16.toml -o vgg16.pdf              # vector PDF, fonts embedded
-cargo run -- examples/vgg16.toml -o vgg16.tex              # standalone TikZ (pdflatex)
-cargo run -- examples/vgg16.toml -o fig.tex --snippet      # bare tikzpicture for \input
-cargo run -- examples/hf/deepseek-v3.json -o ds.svg        # Hugging Face config.json
-cargo run -- examples/onnx/tiny-resnet.onnx -o resnet.svg  # ONNX model
+tensorplot examples/vgg16.toml -o vgg16.svg              # SVG
+tensorplot examples/vgg16.toml -o vgg16.png              # PNG
+tensorplot examples/vgg16.toml -o vgg16.pdf              # vector PDF, fonts embedded
+tensorplot examples/vgg16.toml -o vgg16.tex              # standalone TikZ (pdflatex)
+tensorplot examples/vgg16.toml -o fig.tex --snippet      # bare tikzpicture for \input
+tensorplot examples/hf/deepseek-v3.json -o ds.svg        # Hugging Face config.json
+tensorplot examples/onnx/tiny-resnet.onnx -o resnet.svg  # ONNX model
 ```
 
 The snippet needs `\usepackage{tikz}` and `\usetikzlibrary{arrows.meta}` in your preamble.

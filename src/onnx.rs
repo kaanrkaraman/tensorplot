@@ -157,6 +157,28 @@ fn id(i: usize) -> String {
     format!("n{i}")
 }
 
+/// True if any index in `ancestors` is reachable backwards from any index in `descendants`.
+fn is_ancestor(parents: &[Vec<usize>], ancestors: &[usize], descendants: &[usize]) -> bool {
+    if ancestors.is_empty() || descendants.is_empty() {
+        return false;
+    }
+    let mut visited = vec![false; parents.len()];
+    let mut stack = descendants.to_vec();
+    while let Some(u) = stack.pop() {
+        if u >= parents.len() || visited[u] {
+            continue;
+        }
+        visited[u] = true;
+        for &p in &parents[u] {
+            if ancestors.contains(&p) {
+                return true;
+            }
+            stack.push(p);
+        }
+    }
+    false
+}
+
 /// # Errors
 /// Malformed protobuf, or a model without a graph.
 #[expect(clippy::too_many_lines, reason = "one arm per op family")]
@@ -184,6 +206,7 @@ pub fn parse(model: &[u8]) -> Result<Spec> {
     }
 
     let mut layers: Vec<Layer> = Vec::new();
+    let mut parents: Vec<Vec<usize>> = Vec::new();
     let mut consumed: Vec<bool> = Vec::new();
     for nb in bytes(&g, 1) {
         let n = node(nb)?;
@@ -196,14 +219,22 @@ pub fn parse(model: &[u8]) -> Result<Spec> {
         let first_name = n.inputs.iter().find(|i| tensors.contains_key(*i)).cloned();
         let before = layers.len();
         let weight = |k: usize| n.inputs.get(k).and_then(|w| weights.get(w));
-        let stride = n
+        let explicit_stride = n
             .attrs
             .get("strides")
             .and_then(|s| s.first().copied())
-            .or_else(|| n.attrs.get("kernel_shape")?.first().copied())
-            .and_then(as_u32)
+            .and_then(as_u32);
+        // ONNX Conv defaults stride to 1; Pool falls back to kernel_shape when strides are omitted.
+        let conv_stride = explicit_stride.unwrap_or(1);
+        let pool_stride = explicit_stride
+            .or_else(|| {
+                n.attrs
+                    .get("kernel_shape")
+                    .and_then(|k| k.first().copied())
+                    .and_then(as_u32)
+            })
             .unwrap_or(1);
-        let shrink = |s: Option<u32>| s.map(|s| (s / stride).max(1));
+        let shrink = |s: Option<u32>, stride: u32| s.map(|s| (s / stride).max(1));
 
         let mut layer = |kind: Kind, size: Option<u32>, f: &dyn Fn(&mut Layer)| {
             let mut l = Layer::new(kind, "");
@@ -215,6 +246,9 @@ pub fn parse(model: &[u8]) -> Result<Spec> {
             for &i in &first.from {
                 consumed[i] = true;
             }
+            let mut p = first.from.clone();
+            p.extend(&first.skip);
+            parents.push(p);
             layers.push(l);
             consumed.push(false);
             Src {
@@ -226,15 +260,30 @@ pub fn parse(model: &[u8]) -> Result<Spec> {
         let out = match n.op.as_str() {
             "Conv" => {
                 let ch = weight(1).and_then(|w| w.first().copied()).and_then(as_u32);
-                let size = shrink(first.size);
+                let size = shrink(first.size, conv_stride);
                 layer(Kind::Conv, size, &|l| l.channels = vec![ch.unwrap_or(1)])
             }
-            "MaxPool" | "AveragePool" => layer(Kind::Pool, shrink(first.size), &|_| {}),
+            "MaxPool" | "AveragePool" => {
+                layer(Kind::Pool, shrink(first.size, pool_stride), &|_| {})
+            }
             "GlobalAveragePool" | "GlobalMaxPool" => layer(Kind::Pool, Some(1), &|_| {}),
-            "Gemm" | "MatMul" if weight(1).is_some() => {
-                let w = weight(1).map(Vec::as_slice).unwrap_or_default();
-                let trans = n.op == "Gemm" && n.attr("transB") == Some(1);
-                let units = if trans { w.first() } else { w.last() };
+            "Gemm" | "MatMul" if weight(1).is_some() || weight(0).is_some() => {
+                let (w, from_lhs) = match weight(1) {
+                    Some(w) => (w.as_slice(), false),
+                    None => (weight(0).map(Vec::as_slice).unwrap_or_default(), true),
+                };
+                let trans = if from_lhs {
+                    n.op == "Gemm" && n.attr("transA") == Some(1)
+                } else {
+                    n.op == "Gemm" && n.attr("transB") == Some(1)
+                };
+                let units = if from_lhs {
+                    if trans { w.last() } else { w.first() }
+                } else if trans {
+                    w.first()
+                } else {
+                    w.last()
+                };
                 let units = units.copied().and_then(as_u32).unwrap_or(1);
                 layer(Kind::Fc, first.size, &|l| l.units = Some(units))
             }
@@ -258,13 +307,25 @@ pub fn parse(model: &[u8]) -> Result<Spec> {
             }
             "Add" | "Sum" | "Concat" if dynamic.len() > 1 => {
                 let identity = |s: &Src| s.from.iter().any(|&i| consumed[i]);
-                let olds: Vec<&Src> = dynamic.iter().filter(|s| identity(s)).collect();
-                if n.op != "Concat" && olds.len() == 1 && dynamic.len() == 2 {
-                    let (old, main) = if identity(&dynamic[0]) {
-                        (&dynamic[0], &dynamic[1])
-                    } else {
-                        (&dynamic[1], &dynamic[0])
-                    };
+                let skip_pair = if n.op != "Concat" && dynamic.len() == 2 {
+                    match (identity(&dynamic[0]), identity(&dynamic[1])) {
+                        (true, false) => Some((&dynamic[0], &dynamic[1])),
+                        (false, true) => Some((&dynamic[1], &dynamic[0])),
+                        (true, true) => {
+                            let a_anc_b = is_ancestor(&parents, &dynamic[0].from, &dynamic[1].from);
+                            let b_anc_a = is_ancestor(&parents, &dynamic[1].from, &dynamic[0].from);
+                            match (a_anc_b, b_anc_a) {
+                                (true, false) => Some((&dynamic[0], &dynamic[1])),
+                                (false, true) => Some((&dynamic[1], &dynamic[0])),
+                                _ => None,
+                            }
+                        }
+                        (false, false) => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((old, main)) = skip_pair {
                     let mut s = main.clone();
                     s.skip.extend(&old.from);
                     s.skip.extend(&old.skip);
@@ -331,5 +392,162 @@ mod tests {
     #[test]
     fn garbage_errors() {
         assert!(super::parse(&[0xff, 0xff]).is_err());
+    }
+
+    fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+        pb_varint((field << 3) | 2, out);
+        pb_varint(data.len() as u64, out);
+        out.extend_from_slice(data);
+    }
+
+    fn pb_int(field: u64, v: i64, out: &mut Vec<u8>) {
+        pb_varint(field << 3, out);
+        pb_varint(u64::from_ne_bytes(v.to_ne_bytes()), out);
+    }
+
+    fn pb_tensor(name: &str, dims: &[i64]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims {
+            pb_int(1, d, &mut t);
+        }
+        pb_bytes(8, name.as_bytes(), &mut t);
+        t
+    }
+
+    fn pb_input_nchw(name: &str, h: i64) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for d in [1, 3, h, h] {
+            let mut dim = Vec::new();
+            pb_int(1, d, &mut dim);
+            pb_bytes(1, &dim, &mut shape);
+        }
+        let mut tt = Vec::new();
+        pb_bytes(2, &shape, &mut tt);
+        let mut ty = Vec::new();
+        pb_bytes(1, &tt, &mut ty);
+        let mut vi = Vec::new();
+        pb_bytes(1, name.as_bytes(), &mut vi);
+        pb_bytes(2, &ty, &mut vi);
+        vi
+    }
+
+    fn pb_attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_bytes(1, name.as_bytes(), &mut a);
+        for &v in vals {
+            pb_int(8, v, &mut a);
+        }
+        a
+    }
+
+    fn pb_node(op: &str, ins: &[&str], outs: &[&str], attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut n = Vec::new();
+        for i in ins {
+            pb_bytes(1, i.as_bytes(), &mut n);
+        }
+        for o in outs {
+            pb_bytes(2, o.as_bytes(), &mut n);
+        }
+        pb_bytes(4, op.as_bytes(), &mut n);
+        for a in attrs {
+            pb_bytes(5, a, &mut n);
+        }
+        n
+    }
+
+    fn pb_model(inputs: &[Vec<u8>], inits: &[Vec<u8>], nodes: &[Vec<u8>]) -> Vec<u8> {
+        let mut g = Vec::new();
+        for n in nodes {
+            pb_bytes(1, n, &mut g);
+        }
+        for t in inits {
+            pb_bytes(5, t, &mut g);
+        }
+        for i in inputs {
+            pb_bytes(11, i, &mut g);
+        }
+        let mut m = Vec::new();
+        pb_bytes(7, &g, &mut m);
+        m
+    }
+
+    #[test]
+    fn conv_without_strides_does_not_shrink_by_kernel_shape() {
+        let model = pb_model(
+            &[pb_input_nchw("x", 32)],
+            &[
+                pb_tensor("w1", &[16, 3, 3, 3]),
+                pb_tensor("w2", &[32, 16, 3, 3]),
+            ],
+            &[
+                pb_node(
+                    "Conv",
+                    &["x", "w1"],
+                    &["h1"],
+                    &[pb_attr_ints("kernel_shape", &[3, 3])],
+                ),
+                pb_node(
+                    "Conv",
+                    &["h1", "w2"],
+                    &["y"],
+                    &[
+                        pb_attr_ints("kernel_shape", &[3, 3]),
+                        pb_attr_ints("strides", &[2, 2]),
+                    ],
+                ),
+            ],
+        );
+        let spec = super::parse(&model).unwrap();
+        assert_eq!(spec.layers[0].size, Some(32));
+        assert_eq!(spec.layers[1].size, Some(16));
+    }
+
+    #[test]
+    fn multi_consumer_ancestor_add_becomes_skip_while_parallel_add_merges() {
+        // x -> c0 -> c1; c1 also feeds side tap c_aux; Add(c0, c1) -> c_out
+        let skip_model = pb_model(
+            &[pb_input_nchw("x", 16)],
+            &[pb_tensor("w", &[8, 8, 1, 1])],
+            &[
+                pb_node("Conv", &["x", "w"], &["t0"], &[]),
+                pb_node("Conv", &["t0", "w"], &["t1"], &[]),
+                pb_node("Conv", &["t1", "w"], &["aux"], &[]),
+                pb_node("Add", &["t0", "t1"], &["sum"], &[]),
+                pb_node("Conv", &["sum", "w"], &["out"], &[]),
+            ],
+        );
+        let spec = super::parse(&skip_model).unwrap();
+        assert_eq!(spec.layers[3].from, ["n1"]);
+        assert_eq!(spec.layers[3].skip, ["n0"]);
+
+        // Parallel branches b1 and b2 both consumed by aux taps, then Add(b1, b2) -> out must merge
+        let merge_model = pb_model(
+            &[pb_input_nchw("x", 16)],
+            &[pb_tensor("w", &[8, 8, 1, 1])],
+            &[
+                pb_node("Conv", &["x", "w"], &["t0"], &[]),
+                pb_node("Conv", &["t0", "w"], &["b1"], &[]),
+                pb_node("Conv", &["t0", "w"], &["b2"], &[]),
+                pb_node("Conv", &["b1", "w"], &["aux1"], &[]),
+                pb_node("Conv", &["b2", "w"], &["aux2"], &[]),
+                pb_node("Add", &["b1", "b2"], &["sum"], &[]),
+                pb_node("Conv", &["sum", "w"], &["out"], &[]),
+            ],
+        );
+        let spec = super::parse(&merge_model).unwrap();
+        assert_eq!(spec.layers[5].from, ["n1", "n2"]);
+        assert!(spec.layers[5].skip.is_empty());
     }
 }

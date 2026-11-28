@@ -5,10 +5,10 @@ use std::fmt::Write;
 #[cfg(feature = "cli")]
 use anyhow::{Context, Result};
 
-use crate::scene::{Anchor, EDGE, Font, P3, PT_PER_CM, Prim, Rgb, Scene, page};
+use crate::scene::{
+    Anchor, EDGE, Font, INNER_SEP, P3, PT_PER_CM, Prim, Rgb, Scene, page, text_bbox_cm,
+};
 
-/// TikZ default node `inner sep`, 0.333em at 10pt.
-const INNER_SEP: f64 = 3.33;
 const MARGIN: f64 = 30.0;
 #[cfg(feature = "cli")]
 const PNG_ZOOM: f32 = 3.0;
@@ -31,20 +31,30 @@ fn color(Rgb(r, g, b): Rgb) -> String {
 #[must_use]
 pub fn render(scene: &Scene) -> String {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    let mut grow = |p: P3| {
-        let (x, y) = proj(p);
+    let mut grow = |(x, y): (f64, f64)| {
         (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
     };
     for p in &scene.prims {
         match p {
-            Prim::Poly { pts, .. } => pts.iter().copied().for_each(&mut grow),
-            Prim::Connection { pts, .. } => pts.iter().copied().for_each(&mut grow),
-            Prim::Dashed(a, b) => [*a, *b].into_iter().for_each(&mut grow),
+            Prim::Poly { pts, .. } => pts.iter().map(|&p| proj(p)).for_each(&mut grow),
+            Prim::Connection { pts, .. } => pts.iter().map(|&p| proj(p)).for_each(&mut grow),
+            Prim::Dashed(a, b) => [*a, *b].into_iter().map(proj).for_each(&mut grow),
             Prim::Frame { lo, hi } => {
-                grow([lo.0, lo.1, 0.0]);
-                grow([hi.0, hi.1, 0.0]);
+                grow(flat(*lo));
+                grow(flat(*hi));
             }
-            Prim::Text { at, .. } => grow(*at),
+            Prim::Text {
+                at,
+                shift,
+                anchor,
+                rotate,
+                font,
+                text,
+            } => {
+                let (lo, hi) = text_bbox_cm(*at, *shift, *anchor, *rotate, *font, text);
+                grow(flat(lo));
+                grow(flat(hi));
+            }
         }
     }
     if x0 > x1 {
@@ -122,6 +132,7 @@ pub fn render(scene: &Scene) -> String {
                     Anchor::East => (-INNER_SEP, 0.35 * size, "end"),
                     Anchor::South => (0.0, -INNER_SEP - 0.22 * size, "middle"),
                     Anchor::SouthEast => (-INNER_SEP, -INNER_SEP - 0.22 * size, "end"),
+                    Anchor::SouthWest => (INNER_SEP, -INNER_SEP - 0.22 * size, "start"),
                 };
                 let _ = writeln!(
                     s,
@@ -221,4 +232,81 @@ pub fn png(scene: &Scene) -> Result<Vec<u8>> {
     enc.set_compression(png::Compression::High);
     enc.write_header()?.write_image_data(&rgb)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Anchor, Font, Prim, Scene, build, text_bbox_cm};
+
+    fn parse_viewbox(svg: &str) -> [f64; 4] {
+        let start = svg.find("viewBox=\"").unwrap() + 9;
+        let end = start + svg[start..].find('"').unwrap();
+        let nums: Vec<f64> = svg[start..end]
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        [nums[0], nums[1], nums[2], nums[3]]
+    }
+
+    #[test]
+    fn viewbox_contains_long_and_shifted_captions() {
+        let spec = crate::spec::parse(
+            r#"
+            [[layer]]
+            kind = "embed"
+            name = "Patch Embedding (16x16)"
+            dim = 768
+            seq = 197
+            "#,
+        )
+        .unwrap();
+        let scene = build(&spec).unwrap();
+        let svg = render(&scene);
+        let [vx, vy, vw, vh] = parse_viewbox(&svg);
+        let (lo, hi) = scene
+            .prims
+            .iter()
+            .find_map(|p| match p {
+                Prim::Text {
+                    at,
+                    shift,
+                    anchor,
+                    rotate,
+                    font,
+                    text,
+                } if text == "Patch Embedding (16x16)" => {
+                    Some(text_bbox_cm(*at, *shift, *anchor, *rotate, *font, text))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let (x_min, y_max) = flat(lo);
+        let (x_max, y_min) = flat(hi);
+        assert!(vx < x_min, "viewBox left {vx} clips caption {x_min}");
+        assert!(vx + vw > x_max, "viewBox right clips caption");
+        assert!(vy < y_min, "viewBox top clips caption");
+        assert!(
+            vy + vh > y_max,
+            "viewBox bottom {vy}+{vh} clips caption {y_max}"
+        );
+    }
+
+    #[test]
+    fn escapes_xml_and_handles_empty_scene() {
+        let empty = render(&Scene::default());
+        assert!(empty.starts_with("<svg ") && empty.ends_with("</svg>\n"));
+        let scene = Scene {
+            prims: vec![Prim::Text {
+                at: [0.0, 0.0, 0.0],
+                shift: (0.0, 0.0),
+                anchor: Anchor::North,
+                rotate: 0.0,
+                font: Font::Normal,
+                text: "a & b <c>".into(),
+            }],
+        };
+        let out = render(&scene);
+        assert!(out.contains("a &amp; b &lt;c&gt;"));
+    }
 }
